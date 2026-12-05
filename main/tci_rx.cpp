@@ -1,0 +1,1137 @@
+#include "sdkconfig.h"
+
+#if CONFIG_DIGIBRIDGE_TCI_RX
+
+#include "tci_rx.h"
+#include "audio_capture.h"
+
+#include <atomic>
+#include <cerrno>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <unistd.h>
+#if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
+#include <cmath>
+#endif
+
+#include "driver/uart_vfs.h"
+#include "esp_event.h"
+#include "esp_http_server.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "lwip/sockets.h"
+#include "nvs_flash.h"
+
+static const char *TAG = "tci_rx";
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+static constexpr uint16_t receive_timeout_seconds = 5;
+#endif
+static std::atomic<httpd_handle_t> server{nullptr};
+static std::atomic<int> client_fd{-1};
+static std::atomic<uint32_t> generation{0};
+static std::atomic<uint32_t> frequency{0};
+static std::atomic<bool> streaming{false};
+static std::atomic<bool> frequency_pending{false};
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+static std::atomic<unsigned> mode{0};
+static std::atomic<unsigned> data_mode{4};
+static std::atomic<bool> transmitting{false};
+static std::atomic<bool> ptt_requested{false};
+static std::atomic<bool> tx_source{false};
+static std::atomic<uint32_t> tx_generation{0};
+static std::atomic<uint32_t> status_revision{0};
+static std::atomic<bool> network_up{false};
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+static std::atomic<bool> chrono_pending{false};
+static portMUX_TYPE tx_credit_mux = portMUX_INITIALIZER_UNLOCKED;
+static TciTxWatchdog tx_watchdog;
+static uint32_t chrono_credit = 0;
+static uint32_t tx_pending_frames = 0;
+static constexpr uint32_t tx_window_frames = tci_tx_packet_slots * 960;
+static constexpr uint32_t tx_chrono_frames = 1920;
+static_assert(tx_window_frames % tx_chrono_frames == 0,
+              "TX lookahead must hold whole chrono requests");
+static uint8_t ws_payload[64 + 4096 * 4 + 1];
+#endif
+#endif
+static std::atomic<uint32_t> audio_drops{0};
+static std::atomic<uint32_t> interval_captured{0};
+static std::atomic<uint32_t> interval_sent{0};
+static std::atomic<uint32_t> interval_dropped{0};
+static std::atomic<uint32_t> interval_muted{0};
+#if CONFIG_DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
+static bool rx_muted = false;
+#endif
+static std::atomic<uint32_t> interval_sends{0};
+static std::atomic<uint32_t> interval_send_us{0};
+static std::atomic<uint32_t> max_send_us{0};
+static std::atomic<uint32_t> max_queue_us{0};
+
+struct AudioPacket {
+    std::atomic<bool> used{false};
+    uint32_t generation;
+    int fd;
+    size_t length;
+    int64_t queued_at;
+    uint8_t pcm[1920];
+};
+struct AudioFrame {
+    uint32_t header[16];
+    float samples[1920];
+};
+static_assert(sizeof(float) == 4 && offsetof(AudioFrame, samples) == 64,
+              "TCI audio requires a 64-byte header and float32 samples");
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+static AudioPacket audio_packets[20];
+#else
+static AudioPacket audio_packets[64];
+#endif
+static AudioFrame audio_frame;
+
+static void record_max(std::atomic<uint32_t> &maximum, uint32_t value)
+{
+    uint32_t previous = maximum.load();
+    while (value > previous && !maximum.compare_exchange_weak(previous, value)) {
+    }
+}
+
+static esp_err_t send_text(httpd_handle_t handle, int fd, const char *text)
+{
+    httpd_ws_frame_t frame = {};
+    frame.type = HTTPD_WS_TYPE_TEXT;
+    frame.payload = reinterpret_cast<uint8_t *>(const_cast<char *>(text));
+    frame.len = std::strlen(text);
+    return httpd_ws_send_frame_async(handle, fd, &frame);
+}
+
+static void close_client(httpd_handle_t handle, int fd)
+{
+    if (fd == client_fd.load()) {
+        tci_stop_tx();
+        streaming.store(false);
+        client_fd.store(-1);
+        generation.fetch_add(1);
+        ESP_LOGI(TAG, "TCI client disconnected");
+    }
+    if (close(fd) != 0) {
+        ESP_LOGW(TAG, "Closing HTTP socket %d failed", fd);
+    }
+}
+
+static void send_audio_work(void *arg)
+{
+    auto *packet = static_cast<AudioPacket *>(arg);
+    const bool live = packet->fd == client_fd.load() &&
+        packet->generation == generation.load() && streaming.load();
+#if CONFIG_DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
+    if (live && tci_tx_active()) {
+        interval_muted.fetch_add(packet->length / 2);
+    } else
+#endif
+    if (live) {
+        const int64_t send_started = esp_timer_get_time();
+        record_max(max_queue_us, static_cast<uint32_t>(send_started - packet->queued_at));
+        std::memset(audio_frame.header, 0, sizeof(audio_frame.header));
+        audio_frame.header[1] = 48000;
+        audio_frame.header[2] = 3;
+        audio_frame.header[5] = packet->length;
+        audio_frame.header[6] = 1;
+        audio_frame.header[7] = 2;
+        for (size_t i = 0; i < packet->length / 2; ++i) {
+            const uint16_t bits = static_cast<uint16_t>(packet->pcm[2 * i]) |
+                                  (static_cast<uint16_t>(packet->pcm[2 * i + 1]) << 8);
+            const float sample = static_cast<int16_t>(bits) / 32768.0f;
+            audio_frame.samples[2 * i] = sample;
+            audio_frame.samples[2 * i + 1] = sample;
+        }
+        httpd_ws_frame_t frame = {};
+        frame.type = HTTPD_WS_TYPE_BINARY;
+        frame.payload = reinterpret_cast<uint8_t *>(audio_frame.header);
+        frame.len = sizeof(audio_frame.header) + packet->length * sizeof(float);
+        const auto handle = server.load();
+        const esp_err_t err = httpd_ws_send_frame_async(handle, packet->fd, &frame);
+        const uint32_t send_us = static_cast<uint32_t>(esp_timer_get_time() - send_started);
+        record_max(max_send_us, send_us);
+        interval_send_us.fetch_add(send_us);
+        interval_sends.fetch_add(1);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "TCI audio send failed: %s", esp_err_to_name(err));
+            httpd_sess_trigger_close(handle, packet->fd);
+        } else {
+            interval_sent.fetch_add(packet->length / 2);
+        }
+    }
+    packet->used.store(false);
+}
+
+void tci_rx_audio(const uint8_t *pcm, size_t length)
+{
+    const auto handle = server.load();
+    if (!streaming.load() || !handle || length == 0 || (length & 1) || length > 1920) {
+        return;
+    }
+    interval_captured.fetch_add(length / 2);
+    static int64_t next_report = 0;
+    const int64_t now = esp_timer_get_time();
+    if (now >= next_report) {
+        const uint32_t captured = interval_captured.exchange(0);
+        const uint32_t sent = interval_sent.exchange(0);
+        const uint32_t dropped = interval_dropped.exchange(0);
+        const uint32_t sends = interval_sends.exchange(0);
+        const uint32_t send_us = interval_send_us.exchange(0);
+        const uint32_t send_max = max_send_us.exchange(0);
+        const uint32_t queue_max = max_queue_us.exchange(0);
+        wifi_ap_record_t ap = {};
+        const esp_err_t wifi_err = esp_wifi_sta_get_ap_info(&ap);
+        ESP_LOGI(TAG, "TCI interval: captured=%" PRIu32 " sent=%" PRIu32
+                 " dropped=%" PRIu32 " frames; send avg=%" PRIu32
+                 " max=%" PRIu32 " ms; queue max=%" PRIu32 " ms; muted=%" PRIu32 " frames",
+                 captured, sent, dropped, sends ? send_us / sends / 1000 : 0,
+                 send_max / 1000, queue_max / 1000, interval_muted.exchange(0));
+        if (wifi_err == ESP_OK) {
+            ESP_LOGI(TAG, "Wi-Fi RSSI: %d dBm", ap.rssi);
+        } else {
+            ESP_LOGW(TAG, "Wi-Fi link status unavailable: %s", esp_err_to_name(wifi_err));
+        }
+        next_report = now + 10000000;
+    }
+#if CONFIG_DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
+    const bool mute = tci_tx_active();
+    if (mute != rx_muted) {
+        rx_muted = mute;
+        ESP_LOGI(TAG, "TCI RX audio %s", mute ? "paused during TX" : "resumed after TX");
+    }
+    if (mute) {
+        interval_muted.fetch_add(length / 2);
+        return;
+    }
+#endif
+    AudioPacket *packet = nullptr;
+    for (auto &candidate : audio_packets) {
+        bool expected = false;
+        if (candidate.used.compare_exchange_strong(expected, true)) {
+            packet = &candidate;
+            break;
+        }
+    }
+    if (!packet) {
+        interval_dropped.fetch_add(length / 2);
+        const uint32_t dropped = audio_drops.fetch_add(1) + 1;
+        if (dropped == 1 || dropped % 100 == 0) {
+            ESP_LOGW(TAG, "TCI audio packets dropped: %" PRIu32, dropped);
+        }
+        return;
+    }
+    packet->fd = client_fd.load();
+    packet->generation = generation.load();
+    packet->length = length;
+    packet->queued_at = esp_timer_get_time();
+    std::memcpy(packet->pcm, pcm, length);
+    const esp_err_t err = httpd_queue_work(handle, send_audio_work, packet);
+    if (err != ESP_OK) {
+        packet->used.store(false);
+        interval_dropped.fetch_add(length / 2);
+        ESP_LOGW(TAG, "Cannot queue TCI audio: %s", esp_err_to_name(err));
+    }
+}
+
+static void send_frequency_work(void *)
+{
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    const uint32_t revision = status_revision.load();
+#endif
+    const uint32_t hz = frequency.load();
+    const int fd = client_fd.load();
+    const auto handle = server.load();
+    if (fd >= 0) {
+        if (hz == 0) {
+            ESP_LOGW(TAG, "CAT disconnected; closing TCI client");
+            httpd_sess_trigger_close(handle, fd);
+        } else {
+            char text[160];
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+            const char *name = k3_mode_name(mode.load(), data_mode.load());
+            std::snprintf(text, sizeof(text), "vfo:0,0,%" PRIu32 ";%s%s%s"
+                          "trx:0,%s;tx_enable:0,%s;", hz,
+                          name ? "modulation:0," : "", name ? name : "", name ? ";" : "",
+                          transmitting.load() ? "true" : "false",
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+                          audio_tx_ready() ? "true" : "false");
+#else
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+                          "true");
+#else
+                          "false");
+#endif
+#endif
+#else
+            std::snprintf(text, sizeof(text), "vfo:0,0,%" PRIu32 ";", hz);
+#endif
+            const esp_err_t err = send_text(handle, fd, text);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "TCI frequency send failed: %s", esp_err_to_name(err));
+                httpd_sess_trigger_close(handle, fd);
+            }
+        }
+    }
+    frequency_pending.store(false);
+    if (frequency.load() != hz
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+        || status_revision.load() != revision
+#endif
+    ) {
+        tci_rx_frequency(frequency.load());
+    }
+}
+
+void tci_rx_frequency(uint32_t hz)
+{
+    const uint32_t previous = frequency.exchange(hz);
+    if (hz == 0) {
+        tci_stop_tx();
+    }
+    if (hz != 0 && hz != previous) {
+        ESP_LOGI(TAG, "K3 VFO A: %" PRIu32 " Hz", hz);
+    }
+    const auto handle = server.load();
+    if (client_fd.load() < 0 || !handle || frequency_pending.exchange(true)) {
+        return;
+    }
+    const esp_err_t err = httpd_queue_work(handle, send_frequency_work, nullptr);
+    if (err != ESP_OK) {
+        frequency_pending.store(false);
+        ESP_LOGW(TAG, "Cannot queue TCI frequency: %s", esp_err_to_name(err));
+    }
+}
+
+uint32_t tci_session()
+{
+    return generation.load();
+}
+
+bool tci_control_session(uint32_t session)
+{
+    return client_fd.load() >= 0 && generation.load() == session
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+           && network_up.load()
+#endif
+           ;
+}
+
+void tci_stop_tx()
+{
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    portENTER_CRITICAL(&tx_credit_mux);
+#endif
+    ptt_requested.store(false);
+    tx_source.store(false);
+    tx_generation.fetch_add(1);
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    chrono_credit = 0;
+    tx_pending_frames = 0;
+    tx_watchdog.cancel();
+    portEXIT_CRITICAL(&tx_credit_mux);
+    audio_tx_flush();
+#endif
+    cat_cancel_tx();
+#endif
+}
+
+uint32_t tci_tx_generation()
+{
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    return tx_generation.load();
+#else
+    return 0;
+#endif
+}
+
+bool tci_tx_active()
+{
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    return ptt_requested.load() && tx_source.load() && transmitting.load() &&
+           client_fd.load() >= 0;
+#else
+    return false;
+#endif
+}
+
+void tci_rx_mode(unsigned radio_mode, unsigned radio_data_mode)
+{
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    const bool changed_mode = mode.exchange(radio_mode) != radio_mode;
+    const bool changed_data = data_mode.exchange(radio_data_mode) != radio_data_mode;
+    if (changed_mode || changed_data) {
+        status_revision.fetch_add(1);
+        tci_rx_frequency(frequency.load());
+    }
+#endif
+}
+
+void tci_rx_ptt(bool on)
+{
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    portENTER_CRITICAL(&tx_credit_mux);
+    if (on && ptt_requested.load() && tx_source.load()) {
+        tx_watchdog.confirm(esp_timer_get_time());
+    }
+    // Publish confirmed TX only after starting its audio deadline.
+    const bool previous = transmitting.exchange(on);
+    portEXIT_CRITICAL(&tx_credit_mux);
+#else
+    const bool previous = transmitting.exchange(on);
+#endif
+    if (previous != on) {
+        ESP_LOGI(TAG, "K3 reported TX/pseudo-TX %s (TQ)", on ? "ON" : "OFF");
+        if (!on && ptt_requested.load()) {
+            tci_stop_tx();
+        }
+        status_revision.fetch_add(1);
+        tci_rx_frequency(frequency.load());
+    }
+#endif
+}
+
+void tci_tx_watchdog()
+{
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    portENTER_CRITICAL(&tx_credit_mux);
+    const auto timeout = tx_watchdog.expired(esp_timer_get_time());
+    portEXIT_CRITICAL(&tx_credit_mux);
+    if (timeout != TciTxWatchdog::Timeout::None) {
+        if (timeout == TciTxWatchdog::Timeout::Startup) {
+            ESP_LOGE(TAG, "TCI transmit startup not confirmed within 2000 ms; requesting RX");
+        } else {
+            ESP_LOGE(TAG, "TCI transmit audio stalled for 500 ms; requesting RX");
+        }
+        tci_stop_tx();
+    }
+#endif
+}
+
+void tci_audio_status()
+{
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    status_revision.fetch_add(1);
+    tci_rx_frequency(frequency.load());
+#endif
+}
+
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+struct ChronoRequest {
+    int fd;
+    uint32_t session;
+    uint32_t tx_epoch;
+    int64_t queued_at;
+};
+static ChronoRequest chrono_request;
+static uint32_t announced_tx_epoch = UINT32_MAX;
+
+static esp_err_t send_chrono_request(const ChronoRequest &request, bool receive_assist)
+{
+    if (tci_control_session(request.session) && tci_tx_active() &&
+        tci_tx_generation() == request.tx_epoch) {
+        const int64_t started_at = esp_timer_get_time();
+        if (!receive_assist && started_at - request.queued_at > 40000) {
+            ESP_LOGW(TAG, "TX chrono work queue wait=%" PRId64 " ms",
+                     (started_at - request.queued_at) / 1000);
+        }
+        if (announced_tx_epoch != request.tx_epoch) {
+            const esp_err_t err = send_text(server.load(), request.fd, "trx:0,true;");
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Cannot announce confirmed TX before chrono: %s", esp_err_to_name(err));
+                tci_stop_tx();
+                httpd_sess_trigger_close(server.load(), request.fd);
+                return err;
+            }
+            announced_tx_epoch = request.tx_epoch;
+        }
+        uint32_t header[16] = {};
+        header[1] = 48000;
+        header[2] = 3;
+        header[5] = tx_chrono_frames * 2;
+        header[6] = 3;
+        header[7] = 2;
+        httpd_ws_frame_t frame = {};
+        frame.type = HTTPD_WS_TYPE_BINARY;
+        frame.payload = reinterpret_cast<uint8_t *>(header);
+        frame.len = sizeof(header);
+        for (;;) {
+            portENTER_CRITICAL(&tx_credit_mux);
+            const bool reserve = tci_tx_active() &&
+                tci_tx_generation() == request.tx_epoch &&
+                tx_pending_frames <= tx_window_frames - tx_chrono_frames;
+            if (reserve) {
+                tx_pending_frames += tx_chrono_frames;
+                chrono_credit += tx_chrono_frames;
+            }
+            portEXIT_CRITICAL(&tx_credit_mux);
+            if (!reserve || !tci_control_session(request.session)) {
+                break;
+            }
+            const esp_err_t err = httpd_ws_send_frame_async(server.load(), request.fd, &frame);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "TCI chrono send failed: %s", esp_err_to_name(err));
+                tci_stop_tx();
+                httpd_sess_trigger_close(server.load(), request.fd);
+                return err;
+            }
+            if (receive_assist) {
+                static uint32_t assist_epoch = UINT32_MAX;
+                static uint32_t assisted_requests = 0;
+                if (assist_epoch != request.tx_epoch) {
+                    assist_epoch = request.tx_epoch;
+                    assisted_requests = 0;
+                }
+                ++assisted_requests;
+                if (assisted_requests <= 5 || assisted_requests % 50 == 0) {
+                    ESP_LOGI(TAG, "TX chrono receive assist: requests=%" PRIu32,
+                             assisted_requests);
+                }
+            }
+        }
+        const int64_t elapsed = esp_timer_get_time() - started_at;
+        if (elapsed > 40000) {
+            ESP_LOGW(TAG, "TX chrono send work elapsed=%" PRId64 " ms", elapsed / 1000);
+        }
+    }
+    return ESP_OK;
+}
+
+static void send_chrono_work(void *)
+{
+    send_chrono_request(chrono_request, false);
+    chrono_pending.store(false);
+}
+
+static int receive_socket_error(int error)
+{
+    ESP_LOGW(TAG, "TCI socket receive failed: errno=%d", error);
+    switch (error) {
+    case EAGAIN:
+    case EINTR:
+        return HTTPD_SOCK_ERR_TIMEOUT;
+    case EINVAL:
+    case EBADF:
+    case EFAULT:
+    case ENOTSOCK:
+        return HTTPD_SOCK_ERR_INVALID;
+    default:
+        return HTTPD_SOCK_ERR_FAIL;
+    }
+}
+
+static int receive_with_chrono(httpd_handle_t, int fd, char *buffer,
+                               size_t length, int flags)
+{
+    if (!buffer) {
+        return receive_socket_error(EINVAL);
+    }
+    if (!length) {
+        return 0;
+    }
+    const int64_t deadline = esp_timer_get_time() + receive_timeout_seconds * 1000000LL;
+    for (;;) {
+        ChronoRequest request = {};
+        portENTER_CRITICAL(&tx_credit_mux);
+        const bool pending = chrono_pending.load();
+        if (pending) {
+            request = chrono_request;
+        }
+        portEXIT_CRITICAL(&tx_credit_mux);
+        // Only the queued callback clears pending, so assistance cannot pile up wakeups.
+        if (pending && request.fd == fd && send_chrono_request(request, true) != ESP_OK) {
+            return HTTPD_SOCK_ERR_FAIL;
+        }
+        const int received = recv(fd, buffer, length, flags | MSG_DONTWAIT);
+        if (received >= 0) {
+            return received;
+        }
+        const int error = errno;
+        if (error != EAGAIN || (flags & MSG_DONTWAIT)) {
+            return receive_socket_error(error);
+        }
+        const int64_t remaining = deadline - esp_timer_get_time();
+        if (remaining <= 0) {
+            return receive_socket_error(EAGAIN);
+        }
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(fd, &readable);
+        timeval wait = {};
+        wait.tv_usec = static_cast<suseconds_t>(remaining < 10000 ? remaining : 10000);
+        if (select(fd + 1, &readable, nullptr, nullptr, &wait) < 0) {
+            return receive_socket_error(errno);
+        }
+    }
+}
+#endif
+
+void tci_tx_request_audio()
+{
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    portENTER_CRITICAL(&tx_credit_mux);
+    const bool room = tci_tx_active() &&
+        tx_pending_frames <= tx_window_frames - tx_chrono_frames;
+    const bool queue = room && !chrono_pending.exchange(true);
+    if (queue) {
+        chrono_request = {client_fd.load(), tci_session(), tci_tx_generation(),
+                          esp_timer_get_time()};
+    }
+    portEXIT_CRITICAL(&tx_credit_mux);
+    if (!queue) {
+        return;
+    }
+    const esp_err_t err = httpd_queue_work(server.load(), send_chrono_work, nullptr);
+    if (err != ESP_OK) {
+        chrono_pending.store(false);
+        ESP_LOGE(TAG, "Cannot queue TCI chrono: %s", esp_err_to_name(err));
+        tci_stop_tx();
+    }
+#endif
+}
+
+void tci_tx_audio_consumed(uint32_t frames, uint32_t epoch)
+{
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    portENTER_CRITICAL(&tx_credit_mux);
+    const bool current = epoch == tci_tx_generation();
+    const bool invalid = current && frames > tx_pending_frames;
+    if (current && !invalid) {
+        tx_pending_frames -= frames;
+    }
+    portEXIT_CRITICAL(&tx_credit_mux);
+    if (invalid) {
+        ESP_LOGE(TAG, "USB output consumed more frames than requested");
+        tci_stop_tx();
+    }
+#endif
+}
+
+static esp_err_t on_handshake(httpd_req_t *req)
+{
+    const uint32_t hz = frequency.load();
+    if (client_fd.load() >= 0 || hz == 0) {
+        ESP_LOGW(TAG, "TCI connection refused: client already connected or K3 VFO unavailable");
+        return ESP_FAIL;
+    }
+    const int fd = httpd_req_to_sockfd(req);
+    const int no_delay = 1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) != 0) {
+        ESP_LOGE(TAG, "Cannot disable TCP coalescing for TCI client");
+        return ESP_FAIL;
+    }
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    const esp_err_t receive_err = httpd_sess_set_recv_override(req->handle, fd, receive_with_chrono);
+    if (receive_err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot install TCI chrono-aware receive: %s", esp_err_to_name(receive_err));
+        return receive_err;
+    }
+#endif
+    client_fd.store(fd);
+    generation.fetch_add(1);
+    streaming.store(false);
+    audio_drops.store(0);
+    char burst[640];
+    std::snprintf(burst, sizeof(burst),
+                  "protocol:ExpertSDR3,1.9;device:DigiBridge;receive_only:%s;"
+                  "trx_count:1;channels_count:1;audio_samplerate:48000;"
+                  "audio_stream_sample_type:float32;audio_stream_channels:2;"
+                  "vfo:0,0,%" PRIu32 ";rx_enable:0,true;tx_enable:0,%s;"
+                  "trx:0,%s;%s%s%sstart;ready;",
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+                  "false", hz,
+#else
+                  "true", hz,
+#endif
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+                  audio_tx_ready() ? "true" : "false",
+#else
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+                  "true",
+#else
+                  "false",
+#endif
+#endif
+                  transmitting.load() ? "true" : "false",
+                  mode.load() ? "modulation:0," : "",
+                  mode.load() ? k3_mode_name(mode.load(), data_mode.load()) : "",
+                  mode.load() ? ";" : "");
+#else
+                  "true", hz, "false", "false", "", "", "");
+#endif
+    httpd_ws_frame_t frame = {};
+    frame.type = HTTPD_WS_TYPE_TEXT;
+    frame.payload = reinterpret_cast<uint8_t *>(burst);
+    frame.len = std::strlen(burst);
+    ESP_LOGI(TAG, "TCI client connected; K3 VFO A %" PRIu32 " Hz", hz);
+    return httpd_ws_send_frame(req, &frame);
+}
+
+static esp_err_t on_message(httpd_req_t *req)
+{
+    httpd_ws_frame_t frame = {};
+    esp_err_t err = httpd_ws_recv_frame(req, &frame, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+    const size_t limit = frame.type == HTTPD_WS_TYPE_TEXT ? 512 :
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+                         sizeof(ws_payload) - 1;
+#else
+                         512;
+#endif
+    if (frame.len > limit) {
+        ESP_LOGW(TAG, "Rejecting oversized TCI frame");
+        return ESP_FAIL;
+    }
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    uint8_t *payload = ws_payload;
+#else
+    uint8_t storage[513] = {};
+    uint8_t *payload = storage;
+#endif
+    if (frame.len) {
+        frame.payload = payload;
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+        const int64_t receive_start = esp_timer_get_time();
+#endif
+        err = httpd_ws_recv_frame(req, &frame, limit);
+        if (err != ESP_OK) {
+            return err;
+        }
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+        const uint32_t receive_elapsed = static_cast<uint32_t>(
+            esp_timer_get_time() - receive_start);
+        if (frame.type == HTTPD_WS_TYPE_BINARY) {
+            if (receive_elapsed > 100000) {
+                ESP_LOGW(TAG, "TX payload receive blocked for %" PRIu32 " ms",
+                         receive_elapsed / 1000);
+            }
+            size_t length = 0;
+            if (!decode_tci_tx(payload, frame.len, payload, sizeof(ws_payload), length)) {
+                ESP_LOGE(TAG, "Invalid TCI transmit audio header or samples");
+                tci_stop_tx();
+                return ESP_FAIL;
+            }
+            if (!ptt_requested.load() || !tx_source.load()) {
+                ESP_LOGW(TAG, "Ignoring TX audio outside TCI-source PTT");
+                return ESP_OK;
+            }
+            const uint32_t epoch = tci_tx_generation();
+            const uint32_t frames = static_cast<uint32_t>(length / 4);
+            portENTER_CRITICAL(&tx_credit_mux);
+            const bool credited = epoch == tci_tx_generation() &&
+                tci_tx_active() && frames <= chrono_credit;
+            if (credited) {
+                chrono_credit -= frames;
+            }
+            portEXIT_CRITICAL(&tx_credit_mux);
+            if (!credited) {
+                ESP_LOGE(TAG, "TX audio exceeds outstanding chrono credit or belongs to inactive TX");
+                tci_stop_tx();
+                return ESP_FAIL;
+            }
+            const int64_t enqueue_start = esp_timer_get_time();
+            err = audio_tx_enqueue(payload, length, epoch);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Cannot queue transmit audio: %s", esp_err_to_name(err));
+                tci_stop_tx();
+                return err;
+            }
+            const int64_t enqueue_end = esp_timer_get_time();
+            const uint32_t enqueue_elapsed = static_cast<uint32_t>(enqueue_end - enqueue_start);
+            portENTER_CRITICAL(&tx_credit_mux);
+            if (epoch == tci_tx_generation() && tci_tx_active()) {
+                tx_watchdog.audio(enqueue_end);
+            }
+            portEXIT_CRITICAL(&tx_credit_mux);
+            static uint32_t stats_epoch = UINT32_MAX;
+            static uint32_t packets = 0;
+            static uint32_t receive_us = 0;
+            static uint32_t maximum_us = 0;
+            static uint64_t enqueue_us = 0;
+            static uint32_t enqueue_maximum_us = 0;
+            if (stats_epoch != epoch) {
+                stats_epoch = epoch;
+                packets = receive_us = maximum_us = 0;
+                enqueue_us = enqueue_maximum_us = 0;
+            }
+            ++packets;
+            receive_us += receive_elapsed;
+            if (receive_elapsed > maximum_us) {
+                maximum_us = receive_elapsed;
+            }
+            enqueue_us += enqueue_elapsed;
+            if (enqueue_elapsed > enqueue_maximum_us) {
+                enqueue_maximum_us = enqueue_elapsed;
+            }
+            if (packets <= 5 || packets % 50 == 0 ||
+                receive_elapsed > 40000 || enqueue_elapsed > 20000) {
+                ESP_LOGI(TAG, "TX network: packets=%" PRIu32 " payload recv avg=%" PRIu32
+                         " max=%" PRIu32 " ms; this recv=%" PRIu32
+                         " enqueue=%" PRIu32 " ms; enqueue avg=%" PRIu64
+                         " max=%" PRIu32 " ms; heap=%u minimum=%u",
+                         packets, receive_us / packets / 1000, maximum_us / 1000,
+                         receive_elapsed / 1000, enqueue_elapsed / 1000,
+                         enqueue_us / packets / 1000, enqueue_maximum_us / 1000,
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
+                         static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT)));
+            }
+            return ESP_OK;
+        }
+#endif
+    }
+    if (std::memchr(payload, 0, frame.len)) {
+        ESP_LOGW(TAG, "Rejecting embedded NUL in TCI text");
+        return ESP_FAIL;
+    }
+    payload[frame.len] = 0;
+    if (frame.type != HTTPD_WS_TYPE_TEXT) {
+        ESP_LOGW(TAG, "Rejecting non-text TCI frame; transmit audio is disabled");
+        return ESP_FAIL;
+    }
+    char *context = nullptr;
+    char *cmd = strtok_r(reinterpret_cast<char *>(payload), ";", &context);
+    while (cmd) {
+        const char *response = nullptr;
+        if (std::strcmp(cmd, "audio_samplerate:48000") == 0) {
+            response = "audio_samplerate:48000;";
+        } else if (std::strcmp(cmd, "audio_start:0") == 0) {
+            streaming.store(true);
+            response = "audio_start:0;";
+        } else if (std::strcmp(cmd, "audio_stop:0") == 0) {
+            streaming.store(false);
+            tci_stop_tx();
+            response = "audio_stop:0;";
+        } else if (std::strcmp(cmd, "rx_enable:0,true") == 0) {
+            response = "rx_enable:0,true;";
+        } else if (std::strncmp(cmd, "trx:", 4) == 0 ||
+                   std::strncmp(cmd, "vfo:", 4) == 0 ||
+                   std::strncmp(cmd, "modulation:", 11) == 0) {
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+            CatControl control = {};
+            if (!parse_tci_control(cmd, control)) {
+                ESP_LOGW(TAG, "Invalid or unsupported TCI control: %s", cmd);
+                tci_stop_tx();
+                return ESP_FAIL;
+            }
+            if (control.kind == CatControlKind::Ptt && control.value) {
+                if (ptt_requested.load() && tx_source.load() == control.tci_audio) {
+                    control.kind = CatControlKind::Query;
+                }
+            }
+            if (control.kind == CatControlKind::Ptt && control.value) {
+                if (control.tci_audio &&
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+                    !audio_tx_ready()
+#else
+                    true
+#endif
+                ) {
+                    ESP_LOGE(TAG, "TCI-source PTT rejected: USB transmit audio unavailable");
+                    return ESP_FAIL;
+                }
+            }
+            const uint32_t session = tci_session();
+            const uint32_t tx_epoch = tci_tx_generation();
+            if (control.kind == CatControlKind::Query) {
+                tci_audio_status();
+                err = ESP_OK;
+#if !CONFIG_DIGIBRIDGE_TCI_PTT
+            } else if (control.kind == CatControlKind::Ptt && !control.value) {
+                response = "trx:0,false;";
+                err = ESP_OK;
+#endif
+            } else {
+                err = cat_queue_control(control, session);
+            }
+            if (err != ESP_OK) {
+                return err;
+            }
+            if (control.kind == CatControlKind::Ptt && control.value) {
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+                portENTER_CRITICAL(&tx_credit_mux);
+#endif
+                const bool activate = tci_control_session(session) &&
+                    tci_tx_generation() == tx_epoch;
+                if (activate) {
+                    tx_generation.fetch_add(1);
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+                    chrono_credit = 0;
+                    tx_pending_frames = 0;
+                    if (control.tci_audio) {
+                        tx_watchdog.request(esp_timer_get_time(), transmitting.load());
+                    } else {
+                        tx_watchdog.cancel();
+                    }
+#endif
+                    tx_source.store(control.tci_audio);
+                    ptt_requested.store(true);
+                }
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+                portEXIT_CRITICAL(&tx_credit_mux);
+#endif
+                if (!activate) {
+                    ESP_LOGW(TAG, "PTT request cancelled before activation");
+                    tci_stop_tx();
+                    return ESP_FAIL;
+                }
+            }
+#else
+            ESP_LOGW(TAG, "TCI transmit request rejected");
+            if (std::strncmp(cmd, "trx:", 4) == 0) {
+                response = "trx:0,false;";
+            } else {
+                char status[48];
+                std::snprintf(status, sizeof(status), "vfo:0,0,%" PRIu32 ";", frequency.load());
+                err = send_text(req->handle, httpd_req_to_sockfd(req), status);
+                if (err != ESP_OK) {
+                    return err;
+                }
+            }
+#endif
+        }
+        if (response) {
+            err = send_text(req->handle, httpd_req_to_sockfd(req), response);
+            if (err != ESP_OK) {
+                return err;
+            }
+        }
+        cmd = strtok_r(nullptr, ";", &context);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t start_server()
+{
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = 50001;
+    config.close_fn = close_client;
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    config.recv_wait_timeout = receive_timeout_seconds;
+#endif
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    config.keep_alive_enable = true;
+    config.keep_alive_idle = 5;
+    config.keep_alive_interval = 2;
+    config.keep_alive_count = 3;
+#endif
+    httpd_handle_t handle = nullptr;
+    esp_err_t err = httpd_start(&handle, &config);
+    if (err != ESP_OK) {
+        return err;
+    }
+    httpd_uri_t uri = {};
+    uri.uri = "/";
+    uri.method = HTTP_GET;
+    uri.handler = on_message;
+    uri.is_websocket = true;
+    uri.ws_post_handshake_cb = on_handshake;
+    err = httpd_register_uri_handler(handle, &uri);
+    if (err != ESP_OK) {
+        httpd_stop(handle);
+    } else {
+        server.store(handle);
+    }
+    return err;
+}
+
+static bool read_line(char *out, size_t capacity)
+{
+    static bool skip_lf = false;
+    size_t length = 0;
+    bool invalid = false;
+    for (;;) {
+        const int c = std::getchar();
+        if (c == EOF) {
+            clearerr(stdin);
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (skip_lf) {
+            skip_lf = false;
+            if (c == '\n') {
+                continue;
+            }
+        }
+        if (c == '\r' || c == '\n') {
+            skip_lf = (c == '\r');
+            out[length] = '\0';
+            return !invalid;
+        }
+        if (c == '\b' || c == 127) {
+            if (length > 0) {
+                --length;
+            }
+        } else if (c >= 32 && c <= 126) {
+            if (length + 1 < capacity) {
+                out[length++] = static_cast<char>(c);
+            } else {
+                invalid = true;
+            }
+        } else {
+            invalid = true;
+        }
+    }
+}
+
+static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        ESP_ERROR_CHECK(esp_wifi_connect());
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+        network_up.store(false);
+        generation.fetch_add(1);
+#endif
+        tci_stop_tx();
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+        const int fd = client_fd.load();
+        if (fd >= 0) {
+            httpd_sess_trigger_close(server.load(), fd);
+        }
+#endif
+        ESP_LOGW(TAG, "Wi-Fi disconnected; retrying");
+        const esp_err_t err = esp_wifi_connect();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Wi-Fi reconnect failed: %s", esp_err_to_name(err));
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+        network_up.store(true);
+#endif
+        const auto *event = static_cast<ip_event_got_ip_t *>(data);
+        ESP_LOGI(TAG, "TCI endpoint ws://" IPSTR ":50001/", IP2STR(&event->ip_info.ip));
+        int8_t tx_power = 0;
+        const esp_err_t power_err = esp_wifi_get_max_tx_power(&tx_power);
+        if (power_err == ESP_OK) {
+            ESP_LOGI(TAG, "Wi-Fi TX ceiling: driver=%d.%02d dBm (raw=%d quarter-dBm); PHY=%d dBm",
+                     tx_power / 4, (tx_power % 4) * 25, tx_power,
+                     CONFIG_ESP_PHY_MAX_WIFI_TX_POWER);
+        } else {
+            ESP_LOGW(TAG, "Wi-Fi TX ceiling unavailable: %s", esp_err_to_name(power_err));
+        }
+    }
+}
+
+static void network_task(void *)
+{
+    if (uart_vfs_dev_port_set_rx_line_endings(CONFIG_ESP_CONSOLE_UART_NUM,
+                                               ESP_LINE_ENDINGS_LF) != 0) {
+        ESP_LOGE(TAG, "Cannot configure serial input line endings");
+        vTaskDelete(nullptr);
+        return;
+    }
+    char ssid[33];
+    char password[64];
+    for (;;) {
+        std::printf("\nWi-Fi SSID (serial input; not saved): ");
+        std::fflush(stdout);
+        const bool ssid_ok = read_line(ssid, sizeof(ssid));
+        std::printf("\nWi-Fi WPA2 password (not echoed or saved): ");
+        std::fflush(stdout);
+        const bool password_ok = read_line(password, sizeof(password));
+        std::printf("\n");
+        if (ssid_ok && password_ok && std::strlen(ssid) > 0 &&
+            std::strlen(password) >= 8) {
+            break;
+        }
+        std::memset(password, 0, sizeof(password));
+        ESP_LOGE(TAG, "Invalid ASCII input or SSID/password length; try again");
+    }
+
+    ESP_ERROR_CHECK(nvs_flash_init());
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    if (!esp_netif_create_default_wifi_sta()) {
+        ESP_LOGE(TAG, "Cannot create Wi-Fi station interface");
+        vTaskDelete(nullptr);
+        return;
+    }
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&init));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, nullptr));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, nullptr));
+    wifi_config_t config = {};
+    std::memcpy(config.sta.ssid, ssid, std::strlen(ssid));
+    std::memcpy(config.sta.password, password, std::strlen(password));
+    config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    std::memset(password, 0, sizeof(password));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    std::memset(&config, 0, sizeof(config));
+    const esp_err_t server_err = start_server();
+    if (server_err != ESP_OK) {
+        ESP_LOGE(TAG, "TCI server startup failed: %s", esp_err_to_name(server_err));
+        vTaskDelete(nullptr);
+        return;
+    }
+    ESP_ERROR_CHECK(esp_wifi_start());
+    vTaskDelete(nullptr);
+}
+
+#if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
+static void synthetic_audio_task(void *)
+{
+    uint8_t pcm[1920];
+    for (size_t i = 0; i < sizeof(pcm) / 2; ++i) {
+        const int16_t sample = static_cast<int16_t>(
+            4096.0 * std::sin(6.283185307179586 * static_cast<double>(i % 48) / 48.0));
+        const uint16_t bits = static_cast<uint16_t>(sample);
+        pcm[2 * i] = static_cast<uint8_t>(bits);
+        pcm[2 * i + 1] = static_cast<uint8_t>(bits >> 8);
+    }
+    ESP_LOGW(TAG, "Synthetic 1 kHz receive tone; USB audio workload %s",
+#if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_USB_LOAD
+             "enabled");
+#else
+             "disabled");
+#endif
+    TickType_t wake = xTaskGetTickCount();
+    int64_t previous = esp_timer_get_time();
+    int64_t report_at = previous + 10000000;
+    uint32_t max_period_us = 0;
+    for (;;) {
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(20));
+        const int64_t now = esp_timer_get_time();
+        const uint32_t period_us = static_cast<uint32_t>(now - previous);
+        if (period_us > max_period_us) {
+            max_period_us = period_us;
+        }
+        previous = now;
+        tci_rx_audio(pcm, sizeof(pcm));
+        if (now >= report_at) {
+            ESP_LOGI(TAG, "Synthetic producer maximum period: %" PRIu32 " us", max_period_us);
+            max_period_us = 0;
+            report_at = now + 10000000;
+        }
+    }
+}
+#endif
+
+esp_err_t start_tci_rx()
+{
+#if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
+    if (xTaskCreate(synthetic_audio_task, "tci_synthetic", 4096, nullptr, 5, nullptr) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+#endif
+    if (xTaskCreate(network_task, "tci_network", 6144, nullptr, 5, nullptr) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+#endif

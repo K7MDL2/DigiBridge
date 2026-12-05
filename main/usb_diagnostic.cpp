@@ -1,0 +1,614 @@
+#include "sdkconfig.h"
+
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#if CONFIG_DIGIBRIDGE_TCI_RX
+#include <atomic>
+#endif
+
+#include "driver/gpio.h"
+#include "esp_check.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "usb/cdc_acm_host.h"
+#include "usb/usb_host.h"
+#include "usb/vcp.hpp"
+#include "usb/vcp_cp210x.hpp"
+
+#if CONFIG_DIGIBRIDGE_TCI_RX
+#include "tci_rx.h"
+static std::atomic<TickType_t> last_k3_reply{0};
+static std::atomic<bool> k3_reply_seen{false};
+static constexpr uint32_t cat_poll_ms = 500;
+static std::atomic<uint32_t> cat_rx_bytes{0};
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+struct QueuedControl {
+    CatControl control;
+    uint32_t session;
+    uint32_t cancel_epoch;
+    TickType_t queued_at;
+};
+static QueueHandle_t control_queue;
+static std::atomic<uint32_t> cancel_epoch{0};
+static std::atomic<bool> stop_tx{
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+    true
+#else
+    false
+#endif
+};
+static std::atomic<bool> rx_query_sent{false};
+static std::atomic<uint32_t> rx_query_epoch{0};
+static std::atomic<unsigned> radio_mode{0};
+static std::atomic<unsigned> data_mode{4};
+static std::atomic<TickType_t> last_mode_reply{0};
+static std::atomic<TickType_t> last_ptt_reply{0};
+static std::atomic<bool> awaiting_tx_reply{false};
+static std::atomic<TickType_t> tx_requested_at{0};
+
+void cat_cancel_tx()
+{
+    cancel_epoch.fetch_add(1);
+    rx_query_sent.store(false);
+    stop_tx.store(
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+        true
+#else
+        false
+#endif
+    );
+    awaiting_tx_reply.store(false);
+    if (control_queue) {
+        xQueueReset(control_queue);
+    }
+}
+
+esp_err_t cat_queue_control(const CatControl &control, uint32_t session)
+{
+    if (!control_queue || !tci_control_session(session)) {
+        ESP_LOGW("digibridge", "CAT control rejected: no live TCI session");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (control.kind == CatControlKind::Ptt && control.value == 0) {
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+        tci_stop_tx();
+        return ESP_OK;
+#else
+        ESP_LOGW("digibridge", "CAT PTT disabled in this build");
+        return ESP_ERR_NOT_SUPPORTED;
+#endif
+    }
+#if !CONFIG_DIGIBRIDGE_TCI_PTT
+    if (control.kind == CatControlKind::Ptt) {
+        ESP_LOGW("digibridge", "CAT PTT disabled in this build");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+#endif
+    const TickType_t now = xTaskGetTickCount();
+    if (!k3_reply_seen.load() || now - last_k3_reply.load() > pdMS_TO_TICKS(2000) ||
+        radio_mode.load() == 0 || now - last_mode_reply.load() > pdMS_TO_TICKS(2000)
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+        || now - last_ptt_reply.load() > pdMS_TO_TICKS(2000)
+#endif
+        ) {
+        ESP_LOGW("digibridge", "CAT control rejected: radio status missing or stale");
+        return ESP_ERR_INVALID_STATE;
+    }
+    QueuedControl command{control, session, cancel_epoch.load(), now};
+    if (xQueueSend(control_queue, &command, 0) != pdTRUE) {
+        ESP_LOGE("digibridge", "CAT control queue full");
+        tci_stop_tx();
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+#endif
+#endif
+
+using esp_usb::CP210x;
+using esp_usb::VCP;
+
+static const char *TAG = "digibridge";
+static QueueHandle_t disconnect_queue;
+
+#if CONFIG_DIGIBRIDGE_AUDIO_RX_TEST
+esp_err_t start_audio_capture_diagnostic();
+#endif
+
+static void print_audio_descriptors(const usb_config_desc_t *config)
+{
+    const auto *bytes = reinterpret_cast<const uint8_t *>(config);
+    const size_t total = config->wTotalLength;
+    bool audio_stream = false;
+    for (size_t pos = 0; pos + 2 <= total;) {
+        const uint8_t length = bytes[pos];
+        const uint8_t type = bytes[pos + 1];
+        if (length < 2 || length > total - pos) {
+            ESP_LOGE(TAG, "Invalid descriptor at offset %u", static_cast<unsigned>(pos));
+            return;
+        }
+        const uint8_t *d = bytes + pos;
+        if (type == 4 && length >= 9) {
+            audio_stream = d[5] == 1 && d[6] == 2;
+            if (d[5] == 1) {
+                ESP_LOGI(TAG, "Audio interface %u alt %u subclass %u", d[2], d[3], d[6]);
+            }
+        } else if (audio_stream && (type == 0x24 || type == 0x25)) {
+            std::printf("Audio descriptor:");
+            for (unsigned i = 0; i < length; ++i) {
+                std::printf(" %02x", d[i]);
+            }
+            std::printf("\n");
+            if (type == 0x24 && length >= 8 && d[2] == 2 && d[3] == 1) {
+                ESP_LOGI(TAG, "UAC1 format: %u channels, %u-bit, %u-byte samples",
+                         d[4], d[6], d[5]);
+                const uint8_t count = d[7];
+                const unsigned entries = count == 0 ? 2 : count;
+                if (length < 8 + entries * 3) {
+                    ESP_LOGW(TAG, "Incomplete UAC1 sample-rate descriptor");
+                } else {
+                    for (unsigned i = 0; i < entries; ++i) {
+                        const unsigned offset = 8 + 3 * i;
+                        const uint32_t rate = d[offset] | (d[offset + 1] << 8) |
+                                              (d[offset + 2] << 16);
+                        ESP_LOGI(TAG, "%s rate: %" PRIu32 " Hz",
+                                 count == 0 ? (i == 0 ? "Minimum" : "Maximum") : "Supported",
+                                 rate);
+                    }
+                }
+            }
+        }
+        pos += length;
+    }
+}
+
+static void on_new_device(usb_device_handle_t device)
+{
+    const usb_device_desc_t *descriptor = nullptr;
+    esp_err_t err = usb_host_get_device_descriptor(device, &descriptor);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot read device descriptor: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "USB device VID:PID %04x:%04x", descriptor->idVendor, descriptor->idProduct);
+
+    const usb_config_desc_t *config = nullptr;
+    err = usb_host_get_active_config_descriptor(device, &config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot read configuration: %s", esp_err_to_name(err));
+        return;
+    }
+    print_audio_descriptors(config);
+}
+
+static bool on_serial_data(const uint8_t *data, size_t length, void *)
+{
+#if CONFIG_DIGIBRIDGE_TCI_RX
+    cat_rx_bytes.fetch_add(length);
+    static char reply[64];
+    static size_t used = 0;
+    static bool overflow = false;
+    for (size_t i = 0; i < length; ++i) {
+        const char c = static_cast<char>(data[i]);
+        if (c == ';') {
+            reply[used] = '\0';
+#if CONFIG_DIGIBRIDGE_CAT_ISOLATION_TEST
+            if (!overflow && ((used == 13 && reply[0] == 'F' && reply[1] == 'A') ||
+                (used == 3 && ((reply[0] == 'M' && reply[1] == 'D') ||
+                              (reply[0] == 'D' && reply[1] == 'T') ||
+                              (reply[0] == 'T' && reply[1] == 'Q'))))) {
+                ESP_LOGI(TAG, "CAT isolation reply: %s;", reply);
+            }
+#endif
+            if (!overflow && used == 13 && reply[0] == 'F' && reply[1] == 'A') {
+                uint64_t hz = 0;
+                bool valid = true;
+                for (size_t j = 2; j < used; ++j) {
+                    if (reply[j] < '0' || reply[j] > '9') {
+                        valid = false;
+                        break;
+                    }
+                    hz = hz * 10 + static_cast<unsigned>(reply[j] - '0');
+                }
+                if (valid && hz > 0 && hz <= UINT32_MAX) {
+                    last_k3_reply.store(xTaskGetTickCount());
+                    k3_reply_seen.store(true);
+                    tci_rx_frequency(static_cast<uint32_t>(hz));
+                }
+            }
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+            else if (!overflow && used == 3 && reply[0] == 'M' && reply[1] == 'D') {
+                const unsigned mode = static_cast<unsigned>(reply[2] - '0');
+                if (k3_mode_name(mode, data_mode.load())) {
+                    radio_mode.store(mode);
+                    last_mode_reply.store(xTaskGetTickCount());
+                    tci_rx_mode(mode, data_mode.load());
+                } else {
+                    ESP_LOGW(TAG, "Unsupported K3 mode reply");
+                }
+            } else if (!overflow && used == 3 && reply[0] == 'D' && reply[1] == 'T' &&
+                       reply[2] >= '0' && reply[2] <= '3') {
+                data_mode.store(static_cast<unsigned>(reply[2] - '0'));
+                tci_rx_mode(radio_mode.load(), data_mode.load());
+            } else if (!overflow && used == 3 && reply[0] == 'T' && reply[1] == 'Q' &&
+                       (reply[2] == '0' || reply[2] == '1')) {
+                last_ptt_reply.store(xTaskGetTickCount());
+                if (reply[2] == '1') {
+                    awaiting_tx_reply.store(false);
+                }
+                if (reply[2] == '0' && rx_query_sent.exchange(false) &&
+                    rx_query_epoch.load() == cancel_epoch.load()) {
+                    stop_tx.store(false);
+                }
+                tci_rx_ptt(reply[2] == '1');
+            } else if (!overflow && used == 1 && reply[0] == '?') {
+                ESP_LOGE(TAG, "K3 rejected a CAT command");
+                tci_stop_tx();
+            }
+#endif
+            used = 0;
+            overflow = false;
+        } else if (!overflow && used < sizeof(reply) - 1) {
+            reply[used++] = c;
+        } else {
+            overflow = true;
+        }
+    }
+#else
+    ESP_LOGI(TAG, "Received %u serial bytes", static_cast<unsigned>(length));
+    ESP_LOG_BUFFER_HEX(TAG, data, length);
+#endif
+    return true;
+}
+
+static void on_serial_event(const cdc_acm_host_dev_event_data_t *event, void *)
+{
+    if (event->type == CDC_ACM_HOST_DEVICE_DISCONNECTED) {
+        ESP_LOGW(TAG, "CP210x disconnected");
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+        tci_stop_tx();
+        radio_mode.store(0);
+#endif
+        const bool disconnected = true;
+        if (xQueueSend(disconnect_queue, &disconnected, 0) != pdTRUE) {
+            ESP_LOGE(TAG, "Disconnect notification queue full");
+        }
+    } else if (event->type == CDC_ACM_HOST_ERROR) {
+        ESP_LOGE(TAG, "CP210x USB error: %d", event->data.error);
+    }
+}
+
+static void usb_events(void *)
+{
+    for (;;) {
+        uint32_t flags = 0;
+        esp_err_t err = usb_host_lib_handle_events(portMAX_DELAY, &flags);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "USB host event error: %s", esp_err_to_name(err));
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+}
+
+extern "C" void app_main()
+{
+#if CONFIG_DIGIBRIDGE_TCI_RX
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    ESP_LOGW(TAG, "TCI K3 tuning/mode enabled; CAT polling every %" PRIu32 " ms; PTT %s",
+             cat_poll_ms,
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+             "EXPERIMENTAL");
+#else
+             "disabled");
+#endif
+    control_queue = xQueueCreate(8, sizeof(QueuedControl));
+    if (!control_queue) {
+        ESP_LOGE(TAG, "Cannot create CAT control queue");
+        return;
+    }
+#else
+    ESP_LOGI(TAG, "Receive-only TCI prototype: K3 FA; queries, no TX or tuning writes");
+#endif
+#elif CONFIG_DIGIBRIDGE_K3_CAT_TEST
+    ESP_LOGI(TAG, "USB diagnostic: one K3 FA; read query per connection");
+#else
+    ESP_LOGI(TAG, "USB diagnostic: no CAT commands or audio are transmitted");
+#endif
+#if CONFIG_DIGIBRIDGE_ESP32_S3_USB_OTG
+    const gpio_config_t board_outputs = {
+        .pin_bit_mask = (1ULL << 12) | (1ULL << 13) | (1ULL << 17) | (1ULL << 18),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&board_outputs));
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_12, 0));
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_13, 0));
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_17, 0));
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_12, 1));
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_17, 1));
+    ESP_LOGI(TAG, "USB host selected; current-limited power supplied from USB_DEV");
+#endif
+    disconnect_queue = xQueueCreate(1, sizeof(bool));
+    if (!disconnect_queue) {
+        ESP_LOGE(TAG, "Could not create disconnect queue");
+        return;
+    }
+
+    usb_host_config_t host_config = {};
+    host_config.intr_flags = ESP_INTR_FLAG_LEVEL1;
+    ESP_ERROR_CHECK(usb_host_install(&host_config));
+    ESP_ERROR_CHECK(cdc_acm_host_install(nullptr));
+    ESP_ERROR_CHECK(cdc_acm_host_register_new_dev_callback(on_new_device));
+#if CONFIG_DIGIBRIDGE_TCI_RX
+    ESP_ERROR_CHECK(start_tci_rx());
+#endif
+#if CONFIG_DIGIBRIDGE_AUDIO_RX_TEST && \
+    (!CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST || CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_USB_LOAD)
+    ESP_ERROR_CHECK(start_audio_capture_diagnostic());
+#endif
+    VCP::register_driver<CP210x>();
+    if (xTaskCreate(usb_events, "usb_events", 4096, nullptr, 10, nullptr) != pdPASS) {
+        ESP_LOGE(TAG, "Could not create USB host event task");
+        return;
+    }
+
+    cdc_acm_host_device_config_t config = {};
+    config.connection_timeout_ms = 3000;
+    config.in_buffer_size = 512;
+    config.out_buffer_size = 512;
+    config.event_cb = on_serial_event;
+    config.data_cb = on_serial_data;
+
+    for (;;) {
+        ESP_LOGI(TAG, "Waiting for CP210x 10c4:ea60");
+        std::unique_ptr<CdcAcmDevice> serial(VCP::open(0x10c4, 0xea60, &config));
+        if (!serial) {
+            ESP_LOGW(TAG, "CP210x not opened; retrying");
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+        ESP_LOGI(TAG, "CP210x opened");
+#if CONFIG_DIGIBRIDGE_K3_CAT_TEST || CONFIG_DIGIBRIDGE_TCI_RX
+        cdc_acm_line_coding_t line_coding = {};
+        line_coding.dwDTERate = 38400;
+        line_coding.bCharFormat = 0;
+        line_coding.bParityType = 0;
+        line_coding.bDataBits = 8;
+        esp_err_t err = serial->line_coding_set(&line_coding);
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL || CONFIG_DIGIBRIDGE_CAT_ISOLATION_TEST
+        if (err == ESP_OK) {
+            err = serial->set_control_line_state(false, false);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Cannot deassert CAT DTR/RTS: %s", esp_err_to_name(err));
+            } else {
+                ESP_LOGI(TAG, "CAT DTR/RTS explicitly deasserted; no modem-line PTT");
+            }
+        }
+#endif
+        if (err == ESP_OK) {
+#if !CONFIG_DIGIBRIDGE_TCI_RX
+            uint8_t query[] = {'F', 'A', ';'};
+            err = serial->tx_blocking(query, sizeof(query), 1000);
+            if (err == ESP_OK) {
+                ESP_LOGI(TAG, "Sent K3 VFO A query FA;");
+            } else {
+                ESP_LOGE(TAG, "CAT query failed: %s", esp_err_to_name(err));
+            }
+#endif
+        } else {
+            ESP_LOGE(TAG, "Cannot configure 38400 8N1: %s", esp_err_to_name(err));
+        }
+#else
+        ESP_LOGI(TAG, "No baud, DTR, or RTS settings changed");
+#endif
+        bool disconnected = false;
+#if CONFIG_DIGIBRIDGE_TCI_RX
+        if (err == ESP_OK) {
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+            radio_mode.store(0);
+            data_mode.store(4);
+            tci_stop_tx();
+#endif
+            TickType_t next_poll = 0;
+            TickType_t next_cat_report = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
+            uint32_t poll_count = 0;
+#if CONFIG_DIGIBRIDGE_CAT_ISOLATION_TEST
+            const TickType_t isolation_start = xTaskGetTickCount();
+            unsigned last_phase = UINT32_MAX;
+#endif
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+            uint32_t serviced_cancel = UINT32_MAX;
+            char sequence[64] = {};
+            uint32_t sequence_session = 0;
+            bool receive_sequence = false;
+            TickType_t next_command = 0;
+#endif
+            while (xQueueReceive(disconnect_queue, &disconnected, 0) != pdTRUE) {
+                tci_tx_watchdog();
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+                if (awaiting_tx_reply.load() &&
+                    xTaskGetTickCount() - tx_requested_at.load() > pdMS_TO_TICKS(1500)) {
+                    ESP_LOGE(TAG, "K3 did not confirm PTT within 1500 ms; requesting RX");
+                    tci_stop_tx();
+                }
+#endif
+                if (k3_reply_seen.load() &&
+                    xTaskGetTickCount() - last_k3_reply.load() > pdMS_TO_TICKS(6000)) {
+                    ESP_LOGW(TAG, "K3 VFO reply timed out");
+                    k3_reply_seen.store(false);
+                    tci_rx_frequency(0);
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+                    tci_stop_tx();
+#endif
+                }
+                char command[64] = {};
+                const TickType_t now = xTaskGetTickCount();
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+                if (radio_mode.load() != 0 &&
+                    (now - last_mode_reply.load() > pdMS_TO_TICKS(6000)
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+                     || now - last_ptt_reply.load() > pdMS_TO_TICKS(6000)
+#endif
+                     )) {
+                    ESP_LOGE(TAG, "K3 mode/PTT status timed out; requesting RX");
+                    radio_mode.store(0);
+                    tci_rx_frequency(0);
+                    tci_stop_tx();
+                }
+                if (sequence_session && !tci_control_session(sequence_session)) {
+                    sequence[0] = '\0';
+                    sequence_session = 0;
+                }
+                if (stop_tx.load() && serviced_cancel != cancel_epoch.load()) {
+                    serviced_cancel = cancel_epoch.load();
+                    std::strcpy(sequence, "RX;TQ;");
+                    sequence_session = 0;
+                    receive_sequence = true;
+                    next_command = now;
+                }
+                if (!sequence[0] && !stop_tx.load()) {
+                    QueuedControl request = {};
+                    if (xQueueReceive(control_queue, &request, 0) == pdTRUE) {
+                        if (!tci_control_session(request.session) ||
+                            now - request.queued_at > pdMS_TO_TICKS(2000) ||
+                            (request.control.kind == CatControlKind::Ptt &&
+                             request.cancel_epoch != cancel_epoch.load())) {
+                            ESP_LOGW(TAG, "Discarding stale CAT control request");
+                        } else if (request.control.kind == CatControlKind::Frequency) {
+                            std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;",
+                                          request.control.value);
+                            ESP_LOGI(TAG, "TCI requested VFO A %" PRIu32 " Hz", request.control.value);
+                        } else if (request.control.kind == CatControlKind::Mode) {
+                            std::snprintf(sequence, sizeof(sequence), "MD%" PRIu32 ";%sMD;DT;",
+                                          request.control.value,
+                                          request.control.value == 6 || request.control.value == 9 ?
+                                          "DT0;" : "");
+                        } else if (request.control.kind == CatControlKind::Ptt) {
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+                            if ((radio_mode.load() == 6 || radio_mode.load() == 9) &&
+                                data_mode.load() >= 2) {
+                                ESP_LOGE(TAG, "CAT PTT not supported in FSK-D or PSK-D; select DATA A");
+                                tci_stop_tx();
+                            } else {
+                                std::strcpy(sequence, "TX;TQ;");
+                                ESP_LOGW(TAG, "TCI requested K3 PTT ON");
+                            }
+#else
+                            ESP_LOGE(TAG, "Discarding disabled CAT PTT request");
+#endif
+                        } else {
+                            std::strcpy(sequence, "FA;MD;DT;TQ;");
+                        }
+                        if (sequence[0]) {
+                            sequence_session = request.session;
+                            receive_sequence = false;
+                        }
+                    }
+                }
+                if (!sequence[0] && now >= next_poll) {
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+                    std::strcpy(sequence, "FA;MD;DT;TQ;");
+#else
+                    std::strcpy(sequence, "FA;MD;DT;");
+#endif
+                    sequence_session = 0;
+                    receive_sequence = false;
+                    next_poll = now + pdMS_TO_TICKS(cat_poll_ms);
+                    ++poll_count;
+                }
+                if (sequence[0] && now >= next_command) {
+                    if (!pop_k3_command(sequence, command, sizeof(command))) {
+                        ESP_LOGE(TAG, "Invalid internal CAT command sequence");
+                        sequence[0] = '\0';
+                        tci_stop_tx();
+                    } else {
+                        next_command = now + pdMS_TO_TICKS(100);
+                    }
+                }
+#else
+                if (now >= next_poll) {
+#if CONFIG_DIGIBRIDGE_CAT_ISOLATION_TEST
+                    const char *queries[] = {"FA;", "MD;", "DT;", "TQ;", "RX;"};
+                    const unsigned phase = (now - isolation_start) / pdMS_TO_TICKS(10000);
+                    const char *query = phase < 5 ? queries[phase] : "FA;";
+                    if (phase != last_phase && (phase < 5 || last_phase < 5)) {
+                        ESP_LOGW(TAG, "CAT isolation phase %u: %s%s", phase, query,
+                                 phase >= 5 ? " (complete; FA only)" : "");
+                        last_phase = phase;
+                    }
+                    std::strcpy(command, query);
+#else
+                    std::strcpy(command, "FA;");
+#endif
+                    next_poll = now + pdMS_TO_TICKS(cat_poll_ms);
+                    ++poll_count;
+                }
+#endif
+                if (command[0]) {
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+                    if (stop_tx.load() && serviced_cancel != cancel_epoch.load()) {
+                        serviced_cancel = cancel_epoch.load();
+                        std::strcpy(command, "RX;");
+                        std::strcpy(sequence, "TQ;");
+                        sequence_session = 0;
+                        receive_sequence = true;
+                    }
+                    if (receive_sequence && std::strcmp(command, "TQ;") == 0) {
+                        rx_query_epoch.store(serviced_cancel);
+                        rx_query_sent.store(true);
+                        receive_sequence = false;
+                    }
+                    if (std::strcmp(command, "TX;") == 0) {
+                        tx_requested_at.store(now);
+                        awaiting_tx_reply.store(true);
+                    }
+#endif
+                    const esp_err_t query_err = serial->tx_blocking(
+                        reinterpret_cast<uint8_t *>(command), std::strlen(command), 200);
+                    if (query_err != ESP_OK) {
+                        ESP_LOGE(TAG, "CAT command failed: %s", esp_err_to_name(query_err));
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+                        sequence[0] = '\0';
+                        tci_stop_tx();
+#endif
+                    }
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+                    else if (std::strcmp(command, "RX;") == 0 || std::strcmp(command, "TX;") == 0) {
+                        ESP_LOGW(TAG, "CAT PTT command sent: %s", command);
+                    }
+#endif
+                }
+                if (now >= next_cat_report) {
+                    ESP_LOGI(TAG, "CAT interval: polls=%" PRIu32 " rx_bytes=%" PRIu32
+                             " reply_seen=%d; heap=%u largest=%u",
+                             poll_count, cat_rx_bytes.exchange(0), k3_reply_seen.load(),
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
+                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+                    poll_count = 0;
+                    next_cat_report = now + pdMS_TO_TICKS(10000);
+                }
+                if (xQueueReceive(disconnect_queue, &disconnected, pdMS_TO_TICKS(20)) == pdTRUE) {
+                    break;
+                }
+            }
+        } else {
+            xQueueReceive(disconnect_queue, &disconnected, portMAX_DELAY);
+        }
+        k3_reply_seen.store(false);
+        tci_rx_frequency(0);
+        serial.reset();
+#else
+        if (xQueueReceive(disconnect_queue, &disconnected, portMAX_DELAY) == pdTRUE) {
+            serial.reset();
+        }
+#endif
+    }
+}

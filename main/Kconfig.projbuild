@@ -1,0 +1,60 @@
+menu "DigiBridge"
+
+config DIGIBRIDGE_TCI_RX
+    bool "Experimental K3 TCI server receive audio"
+    default n
+    select DIGIBRIDGE_AUDIO_RX_TEST
+    help
+        Stream DigiRig receive audio and read-only K3 VFO A status over
+        unauthenticated TCI on the local network. Separate options enable
+        tuning/mode control and experimental PTT/transmit audio.
+
+config DIGIBRIDGE_TCI_CONTROL
+    bool "Enable K3 tuning and mode through TCI"
+    depends on DIGIBRIDGE_TCI_RX
+    default n
+    help
+        Allow VFO A and mode writes. Poll actual radio status.
+        Use only on a trusted LAN and keep RF inhibited during validation.
+
+config DIGIBRIDGE_TCI_PTT
+    bool "Enable experimental CAT PTT"
+    depends on DIGIBRIDGE_TCI_CONTROL
+    default n
+    help
+        RF-inhibited tests have verified PTT ON/OFF and software unkey.
+        TQ includes pseudo-transmit states; RF output is not validated.
+        Request RX on startup, reconnect, client loss or control failure.
+
+config DIGIBRIDGE_TCI_TX_AUDIO
+    bool "Enable experimental TCI transmit audio"
+    depends on DIGIBRIDGE_TCI_PTT
+    depends on USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT
+    depends on !DIGIBRIDGE_TCI_SYNTHETIC_TEST
+    default n
+    help
+        Convert 48 kHz float32 stereo TCI packets to DigiRig stereo PCM16.
+        Pace clients with USB-output-driven TCI chronos. Missing transmit
+        audio for 500 ms requests RX. Analog levels need hardware validation.
+
+config DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
+    bool "Pause network receive audio during TCI-audio TX"
+    depends on DIGIBRIDGE_TCI_TX_AUDIO
+    default n
+    help
+        Reduce TCP contention for a half-duplex radio. USB receive capture
+        continues, but network RX audio pauses during TCI-source transmit
+        and resumes on unkey. Radio monitor audio is unavailable over TCI
+        while transmitting. CAT-only PTT does not pause network audio.
+
+config DIGIBRIDGE_ESP32_S3_USB_OTG
+    bool "Use ESP32-S3-USB-OTG board host port"
+    default n
+    help
+        Switch the board's USB data lines to its host port and enable the
+        current-limited host power supply from the USB_DEV connector.
+        This must not be used with a competing host-port power source.
+
+rsource "../diagnostics/Kconfig"
+
+endmenu

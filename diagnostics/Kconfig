@@ -1,0 +1,97 @@
+menu "Diagnostics and scheduling experiments"
+
+config DIGIBRIDGE_CAT_ISOLATION_TEST
+    bool "Isolate K3 polling commands with RF inhibited"
+    depends on DIGIBRIDGE_TCI_RX
+    depends on !DIGIBRIDGE_TCI_CONTROL
+    default n
+    help
+        Poll FA, MD, DT, TQ, then RX individually for ten seconds each,
+        then return to FA only. No TX command or USB output is used.
+        Observe the radio's TX indicator and phase markers on UART.
+
+config DIGIBRIDGE_UAC_PRIORITY_TEST
+    bool "Test USB audio event task priority instead of 5"
+    depends on DIGIBRIDGE_TCI_TX_AUDIO
+    default n
+    help
+        Change only the UAC background event task priority. The default
+        test priority is 10, matching the USB host event task and above
+        the audio producer/consumer tasks.
+        Keep core affinity, transfer geometry, buffers and clock policy
+        unchanged. Use a separate configuration for controlled comparison;
+        this does not establish that scheduling is the dropout cause.
+
+config DIGIBRIDGE_UAC_TEST_PRIORITY
+    int "USB audio event task priority for comparison"
+    depends on DIGIBRIDGE_UAC_PRIORITY_TEST
+    range 1 24
+    default 10
+    help
+        Existing priority-test profiles retain priority 10. Use 20 for
+        an isolated comparison above TCP/IP priority 18. Other task
+        priorities, affinity, buffers and USB scheduling stay unchanged.
+
+config DIGIBRIDGE_USB_HCD_TIMING
+    bool "Trace USB OUT HCD rearm and callback dispatch"
+    depends on DIGIBRIDGE_TCI_TX_AUDIO
+    default n
+    help
+        Instrument build-local USB sources for one selected audio OUT
+        endpoint. Retain bounded actual empty-buffer rearms and ISR
+        completion-to-host-dispatch timing; print only after suspend.
+        Keep priority, affinity, scheduling margin and audio geometry
+        unchanged. This adds diagnostic overhead, not a USB bus trace.
+
+config DIGIBRIDGE_USB_SUBMIT_TIMING
+    bool "Trace same-URB callback-to-HCD submission stages"
+    depends on DIGIBRIDGE_USB_HCD_TIMING
+    default n
+    help
+        Attach bounded stage timestamps to actual empty-pipeline rearms:
+        callback dispatch, UAC ring mutex/refill, USBH endpoint lookup
+        mutex and HCD enqueue/critical-section acquisition. Report after
+        suspend; retain existing priorities, affinity and USB policy.
+        Elapsed stage times include task preemption, not just lock waits.
+
+config DIGIBRIDGE_TCI_SYNTHETIC_TEST
+    bool "Send a synthetic receive tone instead of radio audio"
+    depends on DIGIBRIDGE_TCI_RX
+    default n
+    help
+        Send a 1 kHz diagnostic tone through the TCI receive path at 48 kHz.
+        No audio is sent to the radio. USB audio capture is disabled unless
+        the synthetic USB-load option is enabled.
+
+config DIGIBRIDGE_TCI_SYNTHETIC_USB_LOAD
+    bool "Keep USB audio capture running during synthetic test"
+    depends on DIGIBRIDGE_TCI_SYNTHETIC_TEST
+    default n
+    help
+        Capture and discard DigiRig audio while the synthetic tone streams,
+        to compare network behavior with and without USB audio workload.
+
+config DIGIBRIDGE_K3_CAT_TEST
+    bool "Send one Elecraft K3 VFO A read query on connection"
+    default n
+    help
+        Configure the CP210x for 38400 8N1 and send FA; after each
+        connection. This is a radio-specific diagnostic, not a TCI server.
+
+config DIGIBRIDGE_AUDIO_RX_TEST
+    bool "Capture ten seconds of 48 kHz USB audio input"
+    default n
+    help
+        Capture and summarize the DigiRig's mono 16-bit input. No audio
+        output is started. The capture repeats after a USB reconnection.
+
+config DIGIBRIDGE_AUDIO_TX_SILENCE_TEST
+    bool "Send silent 48 kHz USB audio during input capture"
+    depends on DIGIBRIDGE_AUDIO_RX_TEST
+    depends on !DIGIBRIDGE_TCI_RX
+    default n
+    help
+        Send ten seconds of silent stereo PCM to the DigiRig while the
+        input capture runs. Ensure radio transmission is safely inhibited.
+
+endmenu
