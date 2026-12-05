@@ -25,6 +25,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "lwip/sockets.h"
 #include "nvs_flash.h"
 
@@ -143,10 +144,11 @@ static void send_audio_work(void *arg)
         audio_frame.header[5] = packet->length;
         audio_frame.header[6] = 1;
         audio_frame.header[7] = 2;
+        const float rx_gain = audio_rx_gain();
         for (size_t i = 0; i < packet->length / 2; ++i) {
             const uint16_t bits = static_cast<uint16_t>(packet->pcm[2 * i]) |
                                   (static_cast<uint16_t>(packet->pcm[2 * i + 1]) << 8);
-            const float sample = static_cast<int16_t>(bits) / 32768.0f;
+            const float sample = (static_cast<int16_t>(bits) / 32768.0f) * rx_gain;
             audio_frame.samples[2 * i] = sample;
             audio_frame.samples[2 * i + 1] = sample;
         }
@@ -985,6 +987,84 @@ static bool read_line(char *out, size_t capacity)
     }
 }
 
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+struct AudioLevelRequest {
+    AudioLevelCommand command;
+    AudioLevelState state;
+    esp_err_t result = ESP_FAIL;
+    SemaphoreHandle_t done;
+};
+
+static void audio_level_work(void *arg)
+{
+    auto *request = static_cast<AudioLevelRequest *>(arg);
+    // The HTTP server also owns TCI PTT requests, so they cannot start during a change.
+    request->result = audio_level_control(request->command, request->state);
+    xSemaphoreGive(request->done);
+}
+
+static void audio_console()
+{
+    std::printf("Audio commands: audio | audio help | audio rx 0-100 | audio tx 0-100\n");
+    std::printf("RX: software attenuation, 100%% unchanged. TX: 0%% mute, 1-100%% codec range.\n");
+    std::printf("Changes are saved automatically; adjust between radio activity cycles.\n");
+    SemaphoreHandle_t done = xSemaphoreCreateBinary();
+    if (!done) {
+        ESP_LOGE(TAG, "Cannot create audio console completion semaphore");
+        return;
+    }
+    for (;;) {
+        char line[48];
+        AudioLevelRequest request = {};
+        request.done = done;
+        if (!read_line(line, sizeof(line)) ||
+            !parse_audio_level_command(line, request.command)) {
+            ESP_LOGE(TAG, "Invalid audio command; use audio help (integer levels 0-100)");
+            continue;
+        }
+        if (request.command.action == AudioLevelAction::Help) {
+            std::printf("audio: RX percent and last verified TX hardware state\n"
+                        "audio rx N: software RX attenuation (0 silence, 100 unchanged)\n"
+                        "audio tx N: codec TX volume (0 mute, 1-100 quantized dB range)\n"
+                        "Set commands require TX idle and automatically save on success.\n");
+            continue;
+        }
+        esp_err_t err = httpd_queue_work(server.load(), audio_level_work, &request);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Cannot queue audio command: %s", esp_err_to_name(err));
+            continue;
+        }
+        xSemaphoreTake(done, portMAX_DELAY);
+        if (request.result != ESP_OK) {
+            ESP_LOGE(TAG, "Audio command failed: %s; check logs before retrying",
+                     esp_err_to_name(request.result));
+            continue;
+        }
+        if (request.command.action == AudioLevelAction::Rx ||
+            request.command.action == AudioLevelAction::Tx) {
+            std::printf("Audio level applied and saved.\n");
+        }
+        std::printf("RX software: %u%%. TX USB: %s; ready: %s; controls: %s.\n",
+                    request.state.rx_percent,
+                    request.state.tx_connected ? "connected" : "disconnected",
+                    request.state.tx_ready ? "true" : "false",
+                    request.state.tx_controls_available ? "available" : "unavailable");
+        if (request.state.tx_connected && request.state.tx_controls_available) {
+            std::printf("TX last verified: %.4f dB, mute=%s; range %.4f..%.4f dB, step %.4f dB.\n",
+                        request.state.tx_db / 256.0, request.state.tx_muted ? "true" : "false",
+                        request.state.tx_min / 256.0, request.state.tx_max / 256.0,
+                        request.state.tx_res / 256.0);
+            if (request.state.tx_percent >= 0) {
+                std::printf("TX requested/saved: %d%% (not a measured percentage).\n",
+                            request.state.tx_percent);
+            } else {
+                std::printf("TX hardware unchanged; no saved level request.\n");
+            }
+        }
+    }
+}
+#endif
+
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -1079,6 +1159,9 @@ static void network_task(void *)
         return;
     }
     ESP_ERROR_CHECK(esp_wifi_start());
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    audio_console();
+#endif
     vTaskDelete(nullptr);
 }
 

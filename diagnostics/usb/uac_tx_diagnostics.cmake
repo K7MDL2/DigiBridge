@@ -27,6 +27,45 @@ function(uac_diag_replace before after)
     set(uac_code "${uac_code}" PARENT_SCOPE)
 endfunction()
 
+if(CONFIG_DIGIBRIDGE_USB_CODEC_VOLUME_CHECK)
+    uac_diag_replace([=[    ESP_LOGD(TAG, "Volume range: min %.4fdb (0x%04X), max %.4fdb (0x%04X), res %.4fdb (0x%04X)", _volume_db_i16_2_f(volume_min), volume_min,
+             _volume_db_i16_2_f(volume_max), volume_max, _volume_db_i16_2_f(volume_res), volume_res);]=]
+        [=[    ESP_LOGI(TAG, "USB codec volume range: iface=%u min=%.4f dB raw=%d"
+                 " max=%.4f dB raw=%d res=%.4f dB raw=%d",
+                 (unsigned)iface->dev_info.iface_num,
+                 _volume_db_i16_2_f(volume_min), volume_min,
+                 _volume_db_i16_2_f(volume_max), volume_max,
+                 _volume_db_i16_2_f(volume_res), volume_res);]=])
+endif()
+
+# Expose a fresh, validated range read without accessing private SDK structs in C++.
+uac_diag_replace("esp_err_t uac_host_device_get_volume_db(" [=[
+esp_err_t digibridge_uac_volume_range(uac_host_device_handle_t handle,
+                                     int16_t *minimum, int16_t *maximum,
+                                     int16_t *resolution)
+{
+    uac_iface_t *iface = get_iface_by_handle(handle);
+    UAC_RETURN_ON_INVALID_ARG(iface);
+    UAC_RETURN_ON_INVALID_ARG(minimum);
+    UAC_RETURN_ON_INVALID_ARG(maximum);
+    UAC_RETURN_ON_INVALID_ARG(resolution);
+    UAC_RETURN_ON_ERROR(uac_host_interface_try_lock(iface, DEFAULT_CTRL_XFER_TIMEOUT_MS),
+                        "Unable to lock UAC interface for volume range");
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    if (iface->state == UAC_INTERFACE_STATE_ACTIVE || iface->state == UAC_INTERFACE_STATE_READY) {
+        ret = uac_cs_request_get_volume_range(iface, minimum, maximum, resolution);
+        if (ret == ESP_OK) {
+            iface->vol_min_db = *minimum;
+            iface->vol_max_db = *maximum;
+            iface->vol_res_db = *resolution;
+        }
+    }
+    uac_host_interface_unlock(iface);
+    return ret;
+}
+
+esp_err_t uac_host_device_get_volume_db(]=])
+
 uac_diag_replace([=[#include "esp_log.h"]=] [=[#include "esp_log.h"
 #include "esp_timer.h"
 #include "uac_tx_timing.h"]=])

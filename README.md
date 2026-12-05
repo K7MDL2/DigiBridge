@@ -18,8 +18,13 @@ Linux testing, not a production release.
   connection loss and control/output failure. These are not hardware interlocks.
 * A priority-20 scheduling experiment passed independent ten-second RF/audio
   validation without the previously reproduced dropouts. Normal flag-off UAC
-  priority remains 5; longer client reliability and full FT8 GUI TX/tail
+  priority remains 5; longer client reliability and measured FT8 TX-tail
   qualification remain pending.
+* On 2026-12-05, the operator reported a successful 40 m FT8 contact with
+  clean-looking and clean-sounding monitoring on K3-VHF. This is a real
+  application-contact milestone, not a timed waveform or endurance test.
+  The operator also reports 44 decodes per cycle, including weak and overlapping
+  signals, providing additional functional receive-path evidence.
 
 No IQ stream, authentication or encryption is implemented. Use only on a
 trusted LAN; do not expose the TCI port to the internet. Keep transmission
@@ -87,8 +92,10 @@ can key a radio; they do not run automatically during a build.
 
 The ESP32-S3 supports software Wi-Fi TX limiting. The installed test profile's
 PHY ceiling is 20 dBm (100 mW), with no power-reduction option enabled. A new
-read-only boot log reports the runtime driver cap, but it has not yet been
-deployed. Actual transmitted power also depends on rate and regulatory limits.
+read-only log in the installed verification image reports the runtime driver
+cap after IP acquisition; normal-network startup readback confirmed 20 dBm
+(driver raw 80 quarter-dBm). Actual
+transmitted power also depends on rate and regulatory limits.
 
 Next hardware TODO: retry a stock ESP32-S3-DevKitC-1 after identifying its exact
 module/revision and verifying the soldered jumper's VBUS supply/current and
@@ -96,7 +103,37 @@ backfeed protection. Flash, RF-inhibited bench work and RF validation require
 separate operator readiness. No power change or new flash is implied by this
 repository reorganization.
 
-The final layout's fresh IDE build check is pending a local SDK Python
-environment repair (missing `requests`). Host tests passed; earlier normal
-and priority-20 app builds passed before the profile/Kconfig move. Linux
-execution remains to be tested.
+After restoring missing local SDK Python prerequisites, fresh Windows IDE
+builds passed for normal priority 5 and an opt-in priority-20 codec readback
+profile. That profile reads hardware volume/mute settings without changing
+them. Live RX readback found boost-only hardware volume (0 to +23.8125 dB),
+already at its 0 dB minimum. TX startup exposed a shared USB-device open race;
+a lifecycle serialization fix built, flashed app-only and opened both streams
+in a monitored startup. TX hardware attenuation was verified (-28.375 to
+-0.0625 dB, initially -0.25 dB). No gains were changed during that read-only
+verification. Serial controls and reboot restoration are now bench-verified;
+Linux execution remains untested.
+
+## Serial audio levels
+
+In the TX-enabled profile, after entering Wi-Fi credentials privately, use:
+
+```text
+audio
+audio help
+audio rx 50
+audio tx 70
+```
+
+These examples **change and save levels**. RX is software attenuation:
+0% silence, 100% unchanged. TX is USB codec control: 0% mute, 1-100%
+quantized within the device's reported dB range; 100% is its maximum, not
+the previous setting. Successful changes are saved in NVS and restored
+at startup. With no saved settings, existing gains are preserved.
+Set commands reject active/pending TX; adjust between radio activity cycles.
+The commands are built, host-tested and installed app-only. RF-inhibited
+bench checks verified TX 50% (-13.75 dB), TX 100% (-0.25 dB), and TX 0% mute,
+including stable actual-state readback and saving. Reboot restored RX 50%
+and TX 0%, muted, with underlying TX volume -13.75 dB. TX remains muted
+until explicitly set to a nonzero level. These checks do not requalify RF
+operation or long-run streaming.

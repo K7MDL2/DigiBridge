@@ -130,22 +130,138 @@ Python syntax/CLI and saved HCD/header-parser checks passed; both PowerShell
 tools passed syntax parsing without executing Packet Monitor.
 
 Those app builds precede the subsequent profile/Kconfig reorganization.
-Host C/C++ tests passed from their relocated paths. Fresh IDE build
-verification of the final layout is pending: the IDE-selected SDK Python
-environment failed while importing the component manager with
-`ModuleNotFoundError: No module named 'requests'`, before application
-compilation. The local IDE settings were restored and no SDK packages were
-installed. This is a private experimental source snapshot, not a freshly
-qualified firmware release.
+Host C/C++ tests passed from their relocated paths. Initial fresh IDE builds
+were blocked by missing SDK Python dependencies. After operator approval,
+`requests`, `colorama`, `typing-extensions`, `pyserial` and `pyelftools` were
+restored in the IDE-selected SDK environment; imports and `pip check` passed.
+Fresh Windows IDE builds now pass for normal priority 5 and the priority-20
+codec verification profile. Configuration comparison against the older
+profiles found only the newly introduced codec-check flag. The normal
+generated UAC source is unchanged; all nine USB private include orders and
+the original managed USB fingerprints remain intact. The strict timing tests
+pass in both modes. Temporary IDE settings were restored, including the
+compile-command path updated by the build extension.
 
 The rebuilt priority-20 image includes the read-only Wi-Fi cap log: 922,240
 bytes, SHA256
 `e93adceddeecb552a4de536c4b2561df188902e1e099cb10a3d21b9d54e6e09b`.
-It has **not been flashed or RF-tested**. The installed, independently tested
+It has **not been flashed or RF-tested**. The earlier independently tested
 921,824-byte priority-20 image (`fc932574...`) was preserved separately; its
 hardware qualification does not automatically apply to this rebuilt image.
 
 ## Adaptation and safety
+
+### Read-only codec volume verification
+
+Append `diagnostics/config/sdkconfig.codec-volume-check` to the priority-20
+TX-enabled profile to report RX/TX hardware volume ranges (minimum, maximum,
+resolution), actual current dB values and mute state at startup. The range log
+comes from the driver's existing successful USB range requests; current dB
+readback bypasses the percentage getter's requested-value cache. Unsupported
+controls or failed requests are reported explicitly. The flag is default-off.
+
+This verification does not set volume/mute, scale samples, or save settings.
+User-requested serial controls will use the codec's 0-100% range and
+automatically persist changes only after actual RX/TX support and valid ranges
+are verified. Hardware 100% means the codec's maximum, not necessarily unity;
+0% means its minimum, not necessarily mute. No new level defaults should
+replace the currently working gains.
+
+The approved app image was **924,336 bytes**, SHA256
+`19e582328cc2e012d5f26185db048089cc8ca912520843b26daf4144742a404e`.
+After releasing a busy COM52 serial monitor, app-only deployment wrote
+`0x10000` and passed flash hash verification. Bootloader and partitions were
+not written. Two monitored startups reported RX interface 2: minimum 0 dB,
+maximum +23.8125 dB, resolution 0.1875 dB (raw 0/6096/48), actual current
+0 dB (raw 0), mute false. RX hardware volume is boost-only and already at
+minimum; it cannot attenuate the current input. Software attenuation would
+need an explicit design change and cannot repair clipping at the ADC.
+
+Both startups failed to open stereo TX with `ESP_ERR_INVALID_STATE`; TX
+volume/mute capabilities remain unverified. RX/TX owner tasks could race
+the SDK's shared physical-device registration. Open/start/readback and
+close now share a lifecycle mutex; streaming priorities, buffers and gains
+are unchanged. The revised app builds successfully: **930,704 bytes**,
+SHA256 `56f54c952b5879aa8195db976afacbc52f735169db0763ebf5f157d481bba451`.
+After fresh operator approval, this revised image was flashed only at
+`0x10000` and passed write/hash verification. The monitored startup opened
+both interfaces and reported TCI TX output ready. TX interface 1 reported
+minimum -28.375 dB, maximum -0.0625 dB, resolution 0.1875 dB (raw
+-7264/-16/48), actual current -0.25 dB (raw -64), mute false.
+The startup fix has one successful live check; endurance/RF qualification
+is not implied. The revised image fits the 1 MB factory slot. Each new
+deployment requires separate app-only flash approval and radio/console
+readiness.
+
+### Persisted serial audio controls
+
+The operator approved software RX attenuation and TX mute at 0%. The new
+TX-enabled console is available after private Wi-Fi provisioning:
+`audio`, `audio help`, `audio rx N`, `audio tx N` (integer N, 0-100).
+RX 100% preserves the existing float32 conversion; 0% sends silence.
+TX 0% mutes without raising volume; 1-100% selects a quantized hardware dB
+level and unmutes. Status distinguishes the requested percentage from the
+last actual dB/mute readback.
+The actual dB/mute state and requested percentage are saved together in a
+versioned TX record. Startup restores that actual state, not a recalculated
+ideal level. Earlier percentage-only prototype settings are still readable.
+
+A build-local UAC adapter queries actual minimum/maximum/resolution and
+updates the driver's range cache only after all three USB reads succeed.
+Invalid/unsupported ranges are reported, not replaced by guessed values.
+The console's work runs on the HTTP server owner alongside TCI PTT requests.
+Changes reject active/pending TX and an unsuspended USB output stream.
+NVS writes may briefly disturb RX timing: adjust between radio activity
+cycles, not during critical reception. Failed TX application/readback/save
+attempts restore and verify the previous hardware state; failed rollback
+disables TCI-source TX. A saved TX level that cannot be restored rejects
+TX startup. Wi-Fi credentials remain RAM-only and are not saved.
+
+Focused host test (no hardware or RF):
+
+```sh
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -I main \
+  diagnostics/tests/audio_level_test.cpp -o /tmp/digibridge-audio-level-test
+/tmp/digibridge-audio-level-test
+```
+
+Parser validation, RX scaling endpoints/intermediate level, and hardware
+quantization/range validation tests pass. Windows builds pass for normal
+priority 5 (919,728 bytes) and priority-20/readback (936,496 bytes).
+The latter, SHA256
+`3804eb8f6dd5538bdd601b388c97c65e1b78ddb1903e494756c1aa0f082f4c56`,
+was approved and flashed only at `0x10000`, with write/hash verification
+passing. Original managed USB fingerprints remain unchanged.
+Normal-network startup confirmed a Wi-Fi driver ceiling of 20 dBm
+(raw 80 quarter-dBm), PHY ceiling 20 dBm. This is a configured driver
+ceiling, not a measured RF output. Initial operator-entered commands applied/saved RX 50% and TX 0%
+with actual mute readback true and volume unchanged at -0.25 dB.
+Testing TX 50% exposed device quantization: ideal -14.125 dB read back as
+-13.75 dB. The initial exact-target check rejected it and successfully
+restored the muted state; it did not save the failed request.
+The revised code accepts an in-range, correctly muted/unmuted actual
+readback, re-applies that actual dB/mute and requires an exact stable
+round-trip before saving. This avoids guessing a wider error tolerance.
+The revised app builds (937,248 bytes; SHA256
+`0d1bb5b8211e53ae37fb66fdfecabf3ab9a0941a68102ff68d6c35b46ae4d99e`)
+and focused quantized-readback/TX-record tests pass. After separate approval,
+this revision was flashed app-only at `0x10000`, with write/hash verification.
+RF-inhibited operator tests applied/saved TX 100% (actual -0.25 dB), TX 50%
+(actual -13.75 dB), and TX 0% mute after stable actual-state round-trips.
+Startup logs confirmed RX software 50% and TX 0%, -13.75 dB, mute=true
+restored after reboot; both audio interfaces and CP210x opened.
+The latest normal-priority-5 build also passed (920,464 bytes; SHA256
+`6fb0461b171d63f6f51e2dcd8f5e196b10abe43c77fed1d6039153ad6edc8e70`);
+it was not flashed. Managed USB fingerprints and the dependency lock remain
+unchanged. The reboot bench checks ended at RX 50%, TX 0% muted.
+The operator subsequently applied/saved TX 90%, actual -2.5 dB, unmuted;
+RX remained 50%. This is now the saved operating state. These checks do
+not requalify RF operation or long-run streaming.
+
+The startup warning `USB device with addr(3) is not UAC device` is expected
+when that address belongs to DigiRig's CP210x CAT serial function, which
+the audio driver ignores. The serial driver subsequently opens it. USB
+addresses can change; identify devices by the surrounding VID/PID logs.
 
 Change explicit host paths/endpoints/device selectors before live use.
 Correlation tools require evidence filenames and explicit IQ inputs; preserve

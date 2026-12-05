@@ -2060,6 +2060,184 @@ the DigiRig codec. Longer client reliability and full FT8 GUI TX/tail
 qualification remain pending; the independent clean ten-second priority-20
 RF/audio test is not a substitute for those.
 
+### First reported 40 m FT8 contact (2026-12-05)
+
+The operator reported a successful 40 m FT8 contact and monitored it on
+K3-VHF: "all clean looking and sounding." This advances actual application
+validation beyond receive-only decoding and synthetic/native-client tones.
+
+The operator additionally reports 44 FT8 decodes per cycle, including many
+weak and overlapping signals. Successful decoding under those conditions
+adds functional RX evidence beyond the clean listening impression. The count
+is operator-reported, not an instrumented comparison or a measurement of
+distortion, sample loss or clock accuracy.
+
+This is an operator-observed successful contact, with independent radio
+monitoring, not an instrumented duration/tail measurement. No new UART,
+audio or IQ capture accompanied this report. Measured FT8 GUI TX-tail delivery,
+longer RX/TX reliability, Linux and other-board qualification remain pending.
+No firmware, gain, Wi-Fi-power or scheduling change was made for this report,
+and it does not authorize another assistant-initiated RF test.
+
+The operator subsequently reports running successfully on the normal network.
+This is a qualitative observation, not a new paired transport capture. Confirm
+the current endpoint before another test rather than assuming the former
+hotspot address.
+
+### USB codec level controls: verification first
+
+The operator reports a high SDRoxide S-meter indication even with the K3
+levels already low, and requests independent serial-terminal RX/TX controls
+from 0-100%. They chose **DigiRig USB codec volume**, with automatic persistence
+on each change, rather than software attenuation.
+
+SDRoxide can meter demodulated audio from its audio level and calibration
+when no radio-meter reading is supplied; DigiBridge currently sends no
+calibrated radio S-meter telemetry. A high indication does not by itself
+establish ADC clipping. Keep audio gain adjustment separate from meter
+calibration and preserve the currently successful FT8 levels until verified.
+
+The SDK exposes hardware volume/mute controls, but actual DigiRig RX/TX
+support and valid ranges still need verification. Its percentage getter may
+return a cached requested value, so use real dB readback rather than treating
+that cache as measured hardware state. The normalized setter assumes valid
+minimum/maximum/resolution values; do not use it with an unverified range.
+
+An opt-in, default-off `DIGIBRIDGE_USB_CODEC_VOLUME_CHECK` profile now reports
+the driver's successful USB volume-range queries, actual current dB values
+and mute state at interface startup. It performs no volume/mute writes or
+sample scaling and saves nothing. Hardware 100% is the device's maximum;
+0% is its minimum, not necessarily mute. Persisted serial controls remain
+pending hardware verification, with no silent software fallback or new
+forced maximum-gain default.
+
+After approved SDK prerequisite restoration, fresh Windows normal-priority-5
+and priority-20/readback builds passed, with only the new diagnostic flag
+differing from their reference configurations. The read-only app is 924,336
+bytes, SHA256
+`19e582328cc2e012d5f26185db048089cc8ca912520843b26daf4144742a404e`.
+The IDE first required a bootloader build artifact even for app-only flash;
+building that artifact did not authorize writing it. A subsequent attempt
+failed opening busy COM52, before any write. After the operator closed the
+serial monitor and reconfirmed readiness, the approved app-only flash wrote
+924,336 bytes at `0x10000` and passed hash verification. Bootloader and
+partition table were preserved.
+
+Two SDK-monitored startups read RX interface 2: minimum 0 dB, maximum
++23.8125 dB, resolution 0.1875 dB (raw 0/6096/48), current 0 dB (raw 0),
+mute false. This is boost-only, already at minimum; hardware volume cannot
+lower the current RX level. Software attenuation requires a separate design
+decision and would not repair clipping before digitization. No volume/mute
+write, sample scaling, persistence or RF test was performed.
+
+Both startups failed stereo TX open with `ESP_ERR_INVALID_STATE`, leaving
+TX codec capabilities unverified. The SDK checks its physical-device list
+before opening USB; concurrent RX/TX owner tasks can both see it absent
+before registration completes. USB host rejects a second open by that same
+client. A shared lifecycle mutex now serializes open/start/readback and close,
+without changing streaming priorities, buffers or gains. The revised app
+build passed: 930,704 bytes, SHA256
+`56f54c952b5879aa8195db976afacbc52f735169db0763ebf5f157d481bba451`.
+After fresh operator approval/readiness, this revised image was flashed only
+at `0x10000`, with write/hash verification passing. Its monitored startup
+opened both interfaces and reported TCI TX output ready. TX interface 1
+reported minimum -28.375 dB, maximum -0.0625 dB, resolution 0.1875 dB (raw
+-7264/-16/48), actual current -0.25 dB (raw -64), mute false. RX remained
+at 0 dB and unmuted. This verifies startup once, not endurance or RF quality.
+The installed image is now the 930,704-byte serialized readback image.
+Requested persisted serial controls still require a decision about RX
+software attenuation because its hardware range cannot reduce current gain.
+
+The operator then approved RX software attenuation (0% silence, 100%
+unchanged) and TX mute at 0% with 1-100% hardware volume. The TX-enabled
+serial task now stays alive after private Wi-Fi setup and accepts `audio`,
+`audio help`, `audio rx N` and `audio tx N`. Successful changes are committed
+to the separate `audio_levels` NVS namespace, and saved levels are restored
+before TX readiness. Missing settings do not impose a new hardware level.
+
+TX controls query a fresh valid range through a build-local UAC adapter,
+apply dB/mute, verify real readbacks, and only then persist the requested
+level. Failures attempt verified hardware rollback; failed rollback disables
+TCI-source TX. Console work is serialized with network PTT requests on the
+HTTP server task and rejects active/pending TX or unsuspended USB output.
+RX gain is sampled once per outbound frame and applied to duplicated
+float32 samples. Sample rate, buffer sizing and streaming priorities remain
+unchanged. NVS commits may interrupt RX timing, so changes belong between
+radio activity cycles. Credentials remain unsaved.
+
+Focused strict optimized host parser/scaling/quantization tests and the
+Windows firmware build passed. At this initial build stage, new serial
+commands and NVS restoration were not yet live-tested. Both normal-priority-5 (919,728 bytes) and
+priority-20/readback (936,496 bytes) builds passed. After separate operator
+approval, the latter was flashed app-only at `0x10000`, with write/hash
+verification passing. Installed SHA256:
+`3804eb8f6dd5538bdd601b388c97c65e1b78ddb1903e494756c1aa0f082f4c56`.
+Original managed USB source/header fingerprints are unchanged.
+
+After private normal-network provisioning, runtime Wi-Fi readback reported
+driver ceiling 20 dBm (raw 80 quarter-dBm), PHY ceiling 20 dBm. This does
+not measure actual radiated power. The operator approved RF-inhibited
+RX 50% / TX 0% muted command and reboot-persistence checks, leaving those
+levels until explicitly changed. The operator subsequently entered the
+commands manually, as recorded below.
+
+Operator-entered commands then applied/saved RX 50% and TX 0%. Status
+confirmed real TX mute true, volume still -0.25 dB. TX 50% testing returned
+-13.75 dB for an ideal -14.125 dB request; the initial strict comparison
+rejected the request and verified rollback to the previous muted state.
+The device's actual quantization does not match the assumed ideal steps.
+
+The revised implementation validates actual dB against the reported range
+and mute against the requested zero/nonzero state, then re-applies that
+actual state and requires an exact stable round-trip before persistence.
+It saves requested percentage plus actual dB/mute in one versioned NVS blob,
+restores the actual state at startup, and retains compatibility with the
+first prototype's percentage-only setting. It does not guess an arbitrary
+readback tolerance. Focused readback/blob tests and firmware build passed:
+937,248 bytes, SHA256
+`0d1bb5b8211e53ae37fb66fdfecabf3ab9a0941a68102ff68d6c35b46ae4d99e`.
+After separate approval, this revision was flashed app-only at `0x10000`,
+with write/hash verification passing. RF-inhibited operator checks accepted
+and saved TX 100% with actual -0.25 dB and TX 50% with actual -13.75 dB.
+Both passed the stable actual-state round-trip. TX 0% then saved mute=true,
+preserving the underlying -13.75 dB volume.
+
+Reboot logs confirmed `Restored RX software level: 50%` and
+`Restored TX codec level: 0%, -13.7500 dB, mute=true`. RX hardware remained
+at 0 dB, unmuted, as intended for separate software attenuation. Both audio
+interfaces became ready and CP210x opened. The reboot bench checks ended
+at RX 50%, TX 0% muted.
+At 05:17:06 the operator subsequently applied/saved TX 90%, with verified
+actual -2.5000 dB and mute=false; RX remained 50%. This unmuted state is
+now saved for startup restoration, replacing the bench-test mute setting.
+The latest normal-priority-5 revision also built successfully, 920,464 bytes,
+SHA256 `6fb0461b171d63f6f51e2dcd8f5e196b10abe43c77fed1d6039153ad6edc8e70`.
+It was not flashed. All four managed USB fingerprints and the dependency
+lock remain unchanged. The serial monitor was handed back to the operator.
+No assistant-initiated RF transmission or TCI client test was performed;
+RF operation and long-run streaming were not requalified by these checks.
+
+The operator's startup warning about USB address 3 not being UAC corresponds
+to CP210x CAT serial in the surrounding logs, not the C-Media audio device.
+The UAC driver correctly ignores it and the serial driver opens it normally.
+USB addresses are transient; the VID/PID logs identify the function.
+
+### TODO: SDRoxide connection test while a link is active
+
+The operator reports that **Test connection** fails for an already active
+link. The supplied screenshot shows endpoint `192.168.2.28:50001` and:
+
+```text
+Failed: read error: WebSocket protocol error: Connection reset without closing handshake
+```
+
+Investigate whether the test opens a second client rejected by DigiBridge's
+one-client limit, or whether probe/server WebSocket close handling is faulty.
+These are hypotheses, not an established cause. Confirm the current live
+endpoint before reproduction; do not assume the previous hotspot address.
+The test should report a useful result without disrupting the active receiver
+or FT8 stream. No extra connection or live test was initiated for this report.
+
 ### TODO: retry stock ESP32-S3-DevKitC-1
 
 The operator soldered a bridge on the OTG-USB jumper, expected to provide

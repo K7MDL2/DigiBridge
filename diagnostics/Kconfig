@@ -71,6 +71,16 @@ config DIGIBRIDGE_TCI_SYNTHETIC_USB_LOAD
         Capture and discard DigiRig audio while the synthetic tone streams,
         to compare network behavior with and without USB audio workload.
 
+config DIGIBRIDGE_USB_CODEC_VOLUME_CHECK
+    bool "Read DigiRig codec volume and mute controls at startup"
+    depends on DIGIBRIDGE_TCI_TX_AUDIO
+    default n
+    help
+        Report hardware volume ranges, current dB values and mute state
+        for the RX and TX interfaces. No volume or mute settings are
+        written. Use an isolated diagnostic profile before implementing
+        persisted controls; this does not establish analog gain behavior.
+
 config DIGIBRIDGE_K3_CAT_TEST
     bool "Send one Elecraft K3 VFO A read query on connection"
     default n

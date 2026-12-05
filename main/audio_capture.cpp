@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -13,6 +14,10 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "usb/uac_host.h"
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+#include "nvs.h"
+#include "nvs_flash.h"
+#endif
 #if CONFIG_DIGIBRIDGE_TCI_RX
 #include "tci_rx.h"
 #endif
@@ -25,6 +30,9 @@ static constexpr size_t uac_event_task_priority = 5;
 #endif
 static_assert(uac_event_task_priority > 0 && uac_event_task_priority < configMAX_PRIORITIES);
 static QueueHandle_t events;
+// RX and TX share the driver's physical USB device registration.
+static std::mutex audio_lifecycle_mutex;
+static std::atomic<unsigned> rx_level{100};
 #if CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST || CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
 static QueueHandle_t output_events;
 #endif
@@ -36,8 +44,285 @@ struct TxPacket {
 };
 static QueueHandle_t tx_packets;
 static std::atomic<bool> output_ready{false};
+static std::atomic<bool> output_streaming{false};
 static std::atomic<uint32_t> output_refill_events{0};
+static uac_host_device_handle_t tx_level_device = nullptr;
+static AudioLevelState tx_level_state;
+static int saved_tx_level = -1;
+static bool saved_tx_actual = false;
+static AudioSavedTx saved_tx_setting;
+
+extern "C" esp_err_t digibridge_uac_volume_range(uac_host_device_handle_t handle,
+                                                 int16_t *minimum, int16_t *maximum,
+                                                 int16_t *resolution);
+
+static esp_err_t load_audio_levels()
+{
+    esp_err_t err = nvs_flash_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+    nvs_handle_t storage;
+    err = nvs_open("audio_levels", NVS_READONLY, &storage);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    uint8_t value = 0;
+    err = nvs_get_u8(storage, "rx", &value);
+    if (err == ESP_OK && value <= 100) {
+        rx_level.store(value);
+        ESP_LOGI(TAG, "Restored RX software level: %u%%", value);
+    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "Invalid saved RX level: %s (value=%u)",
+                 esp_err_to_name(err), value);
+        nvs_close(storage);
+        return err == ESP_OK ? ESP_ERR_INVALID_RESPONSE : err;
+    }
+    uint8_t bytes[5];
+    size_t length = sizeof(bytes);
+    err = nvs_get_blob(storage, "tx_state", bytes, &length);
+    if (err == ESP_OK) {
+        if (!decode_audio_saved_tx(bytes, length, saved_tx_setting)) {
+            ESP_LOGE(TAG, "Invalid saved TX level record");
+            nvs_close(storage);
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        saved_tx_actual = true;
+        saved_tx_level = static_cast<int>(saved_tx_setting.percent);
+        nvs_close(storage);
+        return ESP_OK;
+    }
+    if (err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "Cannot read saved TX level record: %s", esp_err_to_name(err));
+        nvs_close(storage);
+        return err;
+    }
+    // Preserve settings from the first percentage-only prototype.
+    err = nvs_get_u8(storage, "tx", &value);
+    if (err == ESP_OK && value <= 100) {
+        saved_tx_level = value;
+    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "Invalid saved TX level: %s (value=%u)",
+                 esp_err_to_name(err), value);
+        nvs_close(storage);
+        return err == ESP_OK ? ESP_ERR_INVALID_RESPONSE : err;
+    }
+    nvs_close(storage);
+    return ESP_OK;
+}
+
+static esp_err_t save_audio_level(const char *key, unsigned percent)
+{
+    nvs_handle_t storage;
+    esp_err_t err = nvs_open("audio_levels", NVS_READWRITE, &storage);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(storage, key, static_cast<uint8_t>(percent));
+    if (err == ESP_OK) {
+        err = nvs_commit(storage);
+    }
+    nvs_close(storage);
+    return err;
+}
+
+static esp_err_t read_tx_level(uac_host_device_handle_t device)
+{
+    int16_t db = 0;
+    bool muted = false;
+    esp_err_t err = uac_host_device_get_volume_db(device, &db);
+    if (err == ESP_OK) {
+        err = uac_host_device_get_mute(device, &muted);
+    }
+    if (err == ESP_OK) {
+        tx_level_state.tx_db = db;
+        tx_level_state.tx_muted = muted;
+    }
+    return err;
+}
+
+static esp_err_t save_tx_level(unsigned percent)
+{
+    uint8_t bytes[5];
+    const AudioSavedTx setting{percent, tx_level_state.tx_db, tx_level_state.tx_muted};
+    encode_audio_saved_tx(setting, bytes);
+    nvs_handle_t storage;
+    esp_err_t err = nvs_open("audio_levels", NVS_READWRITE, &storage);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_blob(storage, "tx_state", bytes, sizeof(bytes));
+    if (err == ESP_OK) {
+        err = nvs_commit(storage);
+    }
+    nvs_close(storage);
+    return err;
+}
+
+static esp_err_t restore_tx_hardware(uac_host_device_handle_t device,
+                                      int16_t db, bool muted)
+{
+    esp_err_t err = uac_host_device_set_volume_db(device, db);
+    if (err == ESP_OK) {
+        err = uac_host_device_set_mute(device, muted);
+    }
+    if (err == ESP_OK) {
+        err = read_tx_level(device);
+    }
+    if (err == ESP_OK &&
+        (tx_level_state.tx_db != db || tx_level_state.tx_muted != muted)) {
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
+    if (err != ESP_OK) {
+        output_ready.store(false);
+        ESP_LOGE(TAG, "TX hardware state verification failed; TX disabled: %s", esp_err_to_name(err));
+        tci_audio_status();
+    }
+    return err;
+}
+
+static esp_err_t apply_tx_level(uac_host_device_handle_t device, unsigned percent,
+                                bool persist)
+{
+    esp_err_t err = read_tx_level(device);
+    if (err != ESP_OK) {
+        return err;
+    }
+    const int16_t previous_db = tx_level_state.tx_db;
+    const bool previous_mute = tx_level_state.tx_muted;
+    const int16_t target = percent == 0 ? previous_db :
+        audio_volume_target(percent, tx_level_state.tx_min,
+                            tx_level_state.tx_max, tx_level_state.tx_res);
+    if (percent != 0) {
+        err = uac_host_device_set_volume_db(device, target);
+    }
+    if (err == ESP_OK) {
+        err = uac_host_device_set_mute(device, percent == 0);
+    }
+    if (err == ESP_OK) {
+        err = read_tx_level(device);
+    }
+    if (err == ESP_OK && !audio_tx_readback_valid(percent, tx_level_state.tx_db,
+                                                 tx_level_state.tx_muted,
+                                                 tx_level_state.tx_min, tx_level_state.tx_max)) {
+        ESP_LOGE(TAG, "Invalid TX level readback: target=%d actual=%d mute=%s",
+                 target, tx_level_state.tx_db, tx_level_state.tx_muted ? "true" : "false");
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
+    if (err == ESP_OK && tx_level_state.tx_db != target) {
+        ESP_LOGW(TAG, "TX codec adjusted volume: requested=%.4f dB actual=%.4f dB",
+                 target / 256.0, tx_level_state.tx_db / 256.0);
+    }
+    if (err == ESP_OK) {
+        // Confirm the measured setting is stable and can be restored exactly.
+        err = restore_tx_hardware(device, tx_level_state.tx_db, tx_level_state.tx_muted);
+    }
+    if (err == ESP_OK && persist) {
+        err = save_tx_level(percent);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "TX level change failed; restoring previous hardware level: %s",
+                 esp_err_to_name(err));
+        restore_tx_hardware(device, previous_db, previous_mute);
+        return err;
+    }
+    tx_level_state.tx_percent = static_cast<int>(percent);
+    saved_tx_level = static_cast<int>(percent);
+    saved_tx_setting = {percent, tx_level_state.tx_db, tx_level_state.tx_muted};
+    saved_tx_actual = true;
+    return ESP_OK;
+}
+
+static esp_err_t prepare_tx_levels(uac_host_device_handle_t device)
+{
+    tx_level_state = {};
+    tx_level_state.tx_connected = true;
+    tx_level_device = device;
+    esp_err_t err = digibridge_uac_volume_range(device, &tx_level_state.tx_min,
+                                               &tx_level_state.tx_max, &tx_level_state.tx_res);
+    if (err == ESP_OK && !audio_volume_range_valid(tx_level_state.tx_min,
+                                                  tx_level_state.tx_max, tx_level_state.tx_res)) {
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
+    if (err == ESP_OK) {
+        err = read_tx_level(device);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "TX codec level controls unavailable: %s", esp_err_to_name(err));
+        return saved_tx_level >= 0 ? err : ESP_OK;
+    }
+    tx_level_state.tx_controls_available = true;
+    if (saved_tx_level >= 0) {
+        if (saved_tx_actual) {
+            if (!audio_tx_readback_valid(saved_tx_setting.percent, saved_tx_setting.db,
+                                         saved_tx_setting.muted, tx_level_state.tx_min,
+                                         tx_level_state.tx_max)) {
+                err = ESP_ERR_INVALID_RESPONSE;
+            } else {
+                err = restore_tx_hardware(device, saved_tx_setting.db, saved_tx_setting.muted);
+                tx_level_state.tx_percent = saved_tx_level;
+            }
+        } else {
+            err = apply_tx_level(device, static_cast<unsigned>(saved_tx_level), false);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Cannot restore saved TX level; TX startup rejected");
+            return err;
+        }
+        ESP_LOGI(TAG, "Restored TX codec level: %d%%, %.4f dB, mute=%s",
+                 saved_tx_level, tx_level_state.tx_db / 256.0,
+                 tx_level_state.tx_muted ? "true" : "false");
+    }
+    return ESP_OK;
+}
 #endif
+
+float audio_rx_gain()
+{
+    return audio_rx_scale(rx_level.load());
+}
+
+esp_err_t audio_level_control(const AudioLevelCommand &command, AudioLevelState &state)
+{
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    const std::lock_guard<std::mutex> lock(audio_lifecycle_mutex);
+    esp_err_t err = ESP_OK;
+    if (command.action == AudioLevelAction::Rx || command.action == AudioLevelAction::Tx) {
+        if (tci_tx_active() || output_streaming.load()) {
+            ESP_LOGW(TAG, "Audio level changes rejected during TX");
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (command.percent > 100) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (command.action == AudioLevelAction::Rx) {
+            err = save_audio_level("rx", command.percent);
+            if (err == ESP_OK) {
+                rx_level.store(command.percent);
+            }
+        } else if (!tx_level_device || !tx_level_state.tx_controls_available ||
+                   !output_ready.load()) {
+            err = ESP_ERR_INVALID_STATE;
+        } else {
+            err = apply_tx_level(tx_level_device, command.percent, true);
+        }
+    } else if (tx_level_device && tx_level_state.tx_controls_available &&
+               !tci_tx_active() && !output_streaming.load()) {
+        err = read_tx_level(tx_level_device);
+    }
+    state = tx_level_state;
+    state.rx_percent = rx_level.load();
+    state.tx_ready = output_ready.load();
+    return err;
+#else
+    (void)command;
+    (void)state;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
 
 bool audio_tx_ready()
 {
@@ -140,6 +425,7 @@ static void on_device_event(uac_host_device_handle_t handle,
 static esp_err_t open_audio(const AudioEvent &event, unsigned channels,
                             QueueHandle_t destination, uac_host_device_handle_t *device)
 {
+    const std::lock_guard<std::mutex> lock(audio_lifecycle_mutex);
     uac_host_device_config_t config = {};
     config.addr = event.address;
     config.iface_num = event.interface_number;
@@ -193,11 +479,47 @@ static esp_err_t open_audio(const AudioEvent &event, unsigned channels,
 #endif
         err = uac_host_device_start(*device, &stream);
     }
+#if CONFIG_DIGIBRIDGE_USB_CODEC_VOLUME_CHECK
+    if (err == ESP_OK) {
+        const char *direction = channels == 1 ? "RX" : "TX";
+        int16_t volume_db = 0;
+        const esp_err_t volume_err = uac_host_device_get_volume_db(*device, &volume_db);
+        if (volume_err == ESP_OK) {
+            ESP_LOGI(TAG, "USB codec %s volume: iface=%u current=%.4f dB raw=%d",
+                     direction, event.interface_number, volume_db / 256.0, volume_db);
+        } else {
+            ESP_LOGW(TAG, "USB codec %s volume read failed: %s",
+                     direction, esp_err_to_name(volume_err));
+        }
+        bool muted = false;
+        const esp_err_t mute_err = uac_host_device_get_mute(*device, &muted);
+        if (mute_err == ESP_OK) {
+            ESP_LOGI(TAG, "USB codec %s mute: iface=%u muted=%s",
+                     direction, event.interface_number, muted ? "true" : "false");
+        } else {
+            ESP_LOGW(TAG, "USB codec %s mute read failed: %s",
+                     direction, esp_err_to_name(mute_err));
+        }
+    }
+#endif
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    if (err == ESP_OK && channels == 2) {
+        err = prepare_tx_levels(*device);
+    }
+#endif
     return err;
 }
 
 static void close_audio(uac_host_device_handle_t device)
 {
+    const std::lock_guard<std::mutex> lock(audio_lifecycle_mutex);
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    if (device && device == tx_level_device) {
+        tx_level_device = nullptr;
+        tx_level_state.tx_connected = false;
+        tx_level_state.tx_controls_available = false;
+    }
+#endif
     if (device) {
         esp_err_t err = uac_host_device_close(device);
         if (err != ESP_OK) {
@@ -336,6 +658,7 @@ static void output_task(void *)
                     break;
                 }
                 active = false;
+                output_streaming.store(false);
                 ESP_LOGI(TAG, "TCI output accepted %" PRIu64 " bytes (network=%" PRIu64
                          "); underruns=%" PRIu32 " startup=%" PRIu32 " stream=%" PRIu32
                          " buffered_waits=%" PRIu32 " uac_priority=%zu",
@@ -369,6 +692,7 @@ static void output_task(void *)
                     break;
                 }
                 active = true;
+                output_streaming.store(true);
                 total = 0;
                 network_total = 0;
                 underruns = 0;
@@ -436,6 +760,7 @@ static void output_task(void *)
                 report_at += 10000000;
             }
         }
+        output_streaming.store(false);
         output_ready.store(false);
         tci_stop_tx();
         tci_audio_status();
@@ -503,6 +828,13 @@ static void audio_task(void *)
 
 esp_err_t start_audio_capture_diagnostic()
 {
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    const esp_err_t levels_err = load_audio_levels();
+    if (levels_err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot load audio level settings: %s", esp_err_to_name(levels_err));
+        return levels_err;
+    }
+#endif
     events = xQueueCreate(8, sizeof(AudioEvent));
     if (!events) {
         return ESP_ERR_NO_MEM;
