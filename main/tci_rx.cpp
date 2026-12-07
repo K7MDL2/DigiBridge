@@ -724,12 +724,17 @@ void tci_tx_watchdog()
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
     portENTER_CRITICAL(&tx_credit_mux);
     const auto timeout = tx_watchdog.expired(esp_timer_get_time());
+    const uint32_t pending = tx_pending_frames;
+    const uint32_t credit = chrono_credit;
     portEXIT_CRITICAL(&tx_credit_mux);
     if (timeout != TciTxWatchdog::Timeout::None) {
         if (timeout == TciTxWatchdog::Timeout::Startup) {
             ESP_LOGE(TAG, "TCI transmit startup not confirmed within 2000 ms; requesting RX");
         } else {
-            ESP_LOGE(TAG, "TCI transmit audio stalled for 500 ms; requesting RX");
+            ESP_LOGE(TAG,
+                     "TCI transmit audio stalled for 1500 ms (pending=%" PRIu32
+                     " credit=%" PRIu32 " chrono_pending=%d); requesting RX",
+                     pending, credit, chrono_pending.load() ? 1 : 0);
         }
         tci_stop_tx();
     }

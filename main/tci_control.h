@@ -16,24 +16,26 @@ struct CatControl {
 struct TciTxWatchdog {
     enum class Timeout { None, Startup, Audio };
 
+    static constexpr int64_t kAudioTimeoutUs = 1500000;
+
     void request(int64_t now, bool confirmed)
     {
         phase = confirmed ? Timeout::Audio : Timeout::Startup;
-        deadline = now + (confirmed ? 500000 : 2000000);
+        deadline = now + (confirmed ? kAudioTimeoutUs : 2000000);
     }
 
     void confirm(int64_t now)
     {
         if (phase == Timeout::Startup) {
             phase = Timeout::Audio;
-            deadline = now + 500000;
+            deadline = now + kAudioTimeoutUs;
         }
     }
 
     void audio(int64_t now)
     {
         if (phase == Timeout::Audio) {
-            deadline = now + 500000;
+            deadline = now + kAudioTimeoutUs;
         }
     }
 
