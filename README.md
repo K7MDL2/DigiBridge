@@ -6,7 +6,9 @@ It allows TCI-compatible desktop software (such as SDR / digital-mode clients) t
 
 This works for an Elecraft K3 today.  Other radios can be easily coded by adding their required equivalent CAT commands and creating a rig selection config option on the console.
 
-For LAN connected radios this project has little use.  For traditional analog interfaced radios, this allows a wireless interface with a local computer for use by programs that support TCI client functionality such as SDROxide.  This is tested with SDROxide.  I plan to test with other TCI client-enabled apps as I find them.
+For LAN connected radios this project has little use.  For traditional analog interfaced radios, this allows a wireless interface with a local computer for use by programs that support TCI client functionality such as SDROxide.  That allows you to operate the radio from multiple locations without a normal computer nearby physically wired to the radio.
+
+This is tested with SDROxide.  I plan to test with other TCI client-enabled apps as I find them.
 
 I have a related project https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge that is a TCI client itself for the purpose of bridging a Xiegu GPA-100 HF amplifier via BLE (aka Bluetooth) to a TCI server enabled radio for band-following and PTT over BT and/or GPIO PTT.  It also provides optional Band and PTT breakout with configurable patterns with console and web page administration.  I may integrate the web and GPIO features in this project.  For now I have an external band decoder on my K3 radios handling things so I do not need it today.  It would be easy to add.  If you have a particular need, open an issue to request a feature idea.  There is also a Discussions area open.
 
