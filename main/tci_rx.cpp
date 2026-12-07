@@ -4,17 +4,20 @@
 
 #include "tci_rx.h"
 #include "audio_capture.h"
+#include "board_config.h"
 
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unistd.h>
 #if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
 #include <cmath>
 #endif
 
+#include "driver/uart.h"
 #include "driver/uart_vfs.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -26,15 +29,20 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
 static const char *TAG = "tci_rx";
+static constexpr uint16_t tci_server_port = 50001;
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
 static constexpr uint16_t receive_timeout_seconds = 5;
 #endif
 static std::atomic<httpd_handle_t> server{nullptr};
 static std::atomic<int> client_fd{-1};
+static portMUX_TYPE client_peer_mux = portMUX_INITIALIZER_UNLOCKED;
+static char client_peer[64] = "none";
 static std::atomic<uint32_t> generation{0};
 static std::atomic<uint32_t> frequency{0};
 static std::atomic<bool> streaming{false};
@@ -74,6 +82,227 @@ static std::atomic<uint32_t> interval_send_us{0};
 static std::atomic<uint32_t> max_send_us{0};
 static std::atomic<uint32_t> max_queue_us{0};
 
+struct LastTciInterval {
+    bool valid = false;
+    uint32_t captured = 0;
+    uint32_t sent = 0;
+    uint32_t dropped = 0;
+    uint32_t avg_send_ms = 0;
+    uint32_t max_send_ms = 0;
+    uint32_t max_queue_ms = 0;
+    uint32_t muted = 0;
+};
+static portMUX_TYPE last_interval_mux = portMUX_INITIALIZER_UNLOCKED;
+static LastTciInterval last_tci_interval;
+static std::atomic<bool> wifi_tx_power_auto{true};
+static std::atomic<bool> wifi_tx_power_reset{false};
+static std::atomic<bool> wifi_auto_reconnect{true};
+static std::atomic<bool> wifi_has_ip{false};
+static SemaphoreHandle_t wifi_got_ip_sem = nullptr;
+
+enum class LogPreset { Off, Error, Warn, Tci, Info };
+static LogPreset current_log_preset = LogPreset::Info;
+
+static const char *log_preset_name(LogPreset preset)
+{
+    switch (preset) {
+    case LogPreset::Off:
+        return "off";
+    case LogPreset::Error:
+        return "error";
+    case LogPreset::Warn:
+        return "warn";
+    case LogPreset::Tci:
+        return "tci";
+    case LogPreset::Info:
+    default:
+        return "info";
+    }
+}
+
+static void apply_log_preset(LogPreset preset)
+{
+    current_log_preset = preset;
+    switch (preset) {
+    case LogPreset::Off:
+        esp_log_level_set("*", ESP_LOG_NONE);
+        break;
+    case LogPreset::Error:
+        esp_log_level_set("*", ESP_LOG_ERROR);
+        break;
+    case LogPreset::Warn:
+        esp_log_level_set("*", ESP_LOG_WARN);
+        break;
+    case LogPreset::Tci:
+        esp_log_level_set("*", ESP_LOG_WARN);
+        esp_log_level_set("tci_rx", ESP_LOG_INFO);
+        break;
+    case LogPreset::Info:
+        esp_log_level_set("*", ESP_LOG_INFO);
+        break;
+    }
+}
+
+static constexpr const char *kWifiNvsNamespace = "wifi_cfg";
+static constexpr const char *kWifiNvsSsidKey = "ssid";
+static constexpr const char *kWifiNvsPassKey = "pass";
+static constexpr const char *kWifiNvsTxPowerKey = "tx_qdbm";
+static constexpr const char *kWifiNvsAutoTxPowerKey = "auto_qdbm";
+
+static bool load_nvs_qdbm(const char *key, int8_t &qdbm)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(kWifiNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return false;
+    }
+    int8_t stored = 0;
+    const esp_err_t err = nvs_get_i8(handle, key, &stored);
+    nvs_close(handle);
+    if (err != ESP_OK || stored < 8 || stored > 80) {
+        return false;
+    }
+    qdbm = stored;
+    return true;
+}
+
+static esp_err_t save_nvs_qdbm(const char *key, int8_t qdbm)
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kWifiNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_i8(handle, key, qdbm);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static esp_err_t clear_nvs_key(const char *key)
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kWifiNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_erase_key(handle, key);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static std::atomic<int8_t> wifi_auto_saved_qdbm{0};
+
+static void maybe_adjust_wifi_tx_power(uint32_t captured, uint32_t dropped,
+                                       uint32_t avg_send_ms, uint32_t max_send_ms,
+                                       int8_t rssi)
+{
+    static constexpr int8_t kPowerStepsQdbm[] = {80, 56, 44, 32};  // 20, 14, 11, 8 dBm
+    static bool active_backoff = false;
+    static bool gave_up = false;
+    static int8_t orig_qdbm = 80;
+    static int8_t floor_bad_intervals = 0;
+
+    if (wifi_tx_power_reset.exchange(false)) {
+        const int8_t saved = wifi_auto_saved_qdbm.load();
+        active_backoff = (saved >= 8 && saved < 80);
+        gave_up = false;
+        orig_qdbm = 80;
+        floor_bad_intervals = 0;
+    }
+    if (!wifi_tx_power_auto.load() || captured < 48000) {
+        return;
+    }
+
+    int8_t cur_qdbm = 80;
+    if (esp_wifi_get_max_tx_power(&cur_qdbm) != ESP_OK) {
+        return;
+    }
+
+    const bool strong_rssi = (rssi >= -65);
+    const bool severe_loss = (dropped * 5 >= captured);  // >= 20% dropped
+    const bool send_stalled = (avg_send_ms >= 50 || max_send_ms >= 500);
+
+    if (!gave_up && strong_rssi && severe_loss && send_stalled) {
+        int8_t next_qdbm = 0;
+        for (int8_t step : kPowerStepsQdbm) {
+            if (step < cur_qdbm) {
+                next_qdbm = step;
+                break;
+            }
+        }
+        if (next_qdbm >= 32) {
+            if (!active_backoff) {
+                orig_qdbm = cur_qdbm;
+                active_backoff = true;
+                floor_bad_intervals = 0;
+            }
+            if (esp_wifi_set_max_tx_power(next_qdbm) == ESP_OK) {
+                ESP_LOGW(TAG,
+                         "Wi-Fi auto TX power: %d.%02d -> %d.%02d dBm "
+                         "(RSSI=%d dBm, dropped=%" PRIu32 "/%" PRIu32 ", send avg=%" PRIu32 " max=%" PRIu32 " ms)",
+                         cur_qdbm / 4, (cur_qdbm % 4) * 25,
+                         next_qdbm / 4, (next_qdbm % 4) * 25,
+                         rssi, dropped, captured, avg_send_ms, max_send_ms);
+            }
+        } else if (active_backoff) {
+            ++floor_bad_intervals;
+            if (floor_bad_intervals >= 1) {
+                if (esp_wifi_set_max_tx_power(orig_qdbm) == ESP_OK) {
+                    ESP_LOGW(TAG,
+                             "Wi-Fi auto TX power: backoff to 8 dBm did not clear stalls; "
+                             "reverting to %d.%02d dBm",
+                             orig_qdbm / 4, (orig_qdbm % 4) * 25);
+                }
+                active_backoff = false;
+                gave_up = true;
+            }
+        }
+        return;
+    }
+
+    if (active_backoff && !severe_loss && !send_stalled) {
+        floor_bad_intervals = 0;
+        if (wifi_auto_saved_qdbm.load() != cur_qdbm) {
+            if (save_nvs_qdbm(kWifiNvsAutoTxPowerKey, cur_qdbm) == ESP_OK) {
+                wifi_auto_saved_qdbm.store(cur_qdbm);
+                ESP_LOGI(TAG, "Wi-Fi auto TX power: settled at %d.%02d dBm; saved for next boot",
+                         cur_qdbm / 4, (cur_qdbm % 4) * 25);
+            }
+        }
+    }
+
+    if (active_backoff && rssi <= -70 && cur_qdbm < orig_qdbm) {
+        int8_t next_qdbm = orig_qdbm;
+        for (size_t i = sizeof(kPowerStepsQdbm) / sizeof(kPowerStepsQdbm[0]); i-- > 0;) {
+            if (kPowerStepsQdbm[i] > cur_qdbm && kPowerStepsQdbm[i] <= orig_qdbm) {
+                next_qdbm = kPowerStepsQdbm[i];
+                break;
+            }
+        }
+        if (esp_wifi_set_max_tx_power(next_qdbm) == ESP_OK) {
+            ESP_LOGI(TAG,
+                     "Wi-Fi auto TX power: weak RSSI (%d dBm), raising %d.%02d -> %d.%02d dBm",
+                     rssi, cur_qdbm / 4, (cur_qdbm % 4) * 25,
+                     next_qdbm / 4, (next_qdbm % 4) * 25);
+            if (next_qdbm >= orig_qdbm) {
+                active_backoff = false;
+                if (wifi_auto_saved_qdbm.load() != orig_qdbm) {
+                    clear_nvs_key(kWifiNvsAutoTxPowerKey);
+                    wifi_auto_saved_qdbm.store(0);
+                }
+            }
+        }
+    }
+}
+
 struct AudioPacket {
     std::atomic<bool> used{false};
     uint32_t generation;
@@ -111,14 +340,66 @@ static esp_err_t send_text(httpd_handle_t handle, int fd, const char *text)
     return httpd_ws_send_frame_async(handle, fd, &frame);
 }
 
+static void format_peer_addr(int fd, char *out, size_t out_size)
+{
+    sockaddr_storage addr = {};
+    socklen_t len = sizeof(addr);
+    if (getpeername(fd, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
+        std::snprintf(out, out_size, "unknown");
+        return;
+    }
+    if (addr.ss_family == AF_INET) {
+        const auto *in = reinterpret_cast<const sockaddr_in *>(&addr);
+        char ip[INET_ADDRSTRLEN] = {};
+        if (inet_ntop(AF_INET, &in->sin_addr, ip, sizeof(ip))) {
+            std::snprintf(out, out_size, "%s:%u", ip, ntohs(in->sin_port));
+            return;
+        }
+    } else if (addr.ss_family == AF_INET6) {
+        const auto *in6 = reinterpret_cast<const sockaddr_in6 *>(&addr);
+        if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
+            in_addr v4 = {};
+            std::memcpy(&v4, &in6->sin6_addr.un.u32_addr[3], sizeof(v4));
+            char ip[INET_ADDRSTRLEN] = {};
+            if (inet_ntop(AF_INET, &v4, ip, sizeof(ip))) {
+                std::snprintf(out, out_size, "%s:%u", ip, ntohs(in6->sin6_port));
+                return;
+            }
+        }
+        char ip[INET6_ADDRSTRLEN] = {};
+        if (inet_ntop(AF_INET6, &in6->sin6_addr, ip, sizeof(ip))) {
+            std::snprintf(out, out_size, "[%s]:%u", ip, ntohs(in6->sin6_port));
+            return;
+        }
+    }
+    std::snprintf(out, out_size, "unknown");
+}
+
+static void set_client_peer(const char *peer)
+{
+    portENTER_CRITICAL(&client_peer_mux);
+    std::snprintf(client_peer, sizeof(client_peer), "%s", peer ? peer : "none");
+    portEXIT_CRITICAL(&client_peer_mux);
+}
+
+static void get_client_peer(char *out, size_t out_size)
+{
+    portENTER_CRITICAL(&client_peer_mux);
+    std::snprintf(out, out_size, "%s", client_peer);
+    portEXIT_CRITICAL(&client_peer_mux);
+}
+
 static void close_client(httpd_handle_t handle, int fd)
 {
     if (fd == client_fd.load()) {
+        char peer[sizeof(client_peer)];
+        get_client_peer(peer, sizeof(peer));
         tci_stop_tx();
         streaming.store(false);
         client_fd.store(-1);
+        set_client_peer("none");
         generation.fetch_add(1);
-        ESP_LOGI(TAG, "TCI client disconnected");
+        ESP_LOGI(TAG, "TCI client %s disconnected", peer);
     }
     if (close(fd) != 0) {
         ESP_LOGW(TAG, "Closing HTTP socket %d failed", fd);
@@ -191,13 +472,23 @@ void tci_rx_audio(const uint8_t *pcm, size_t length)
         const uint32_t queue_max = max_queue_us.exchange(0);
         wifi_ap_record_t ap = {};
         const esp_err_t wifi_err = esp_wifi_sta_get_ap_info(&ap);
-        ESP_LOGI(TAG, "TCI interval: captured=%" PRIu32 " sent=%" PRIu32
+        char peer[sizeof(client_peer)];
+        get_client_peer(peer, sizeof(peer));
+        const uint32_t avg_send_ms = sends ? send_us / sends / 1000 : 0;
+        const uint32_t max_send_ms = send_max / 1000;
+        const uint32_t max_queue_ms = queue_max / 1000;
+        const uint32_t muted = interval_muted.exchange(0);
+        portENTER_CRITICAL(&last_interval_mux);
+        last_tci_interval = {true, captured, sent, dropped, avg_send_ms, max_send_ms, max_queue_ms, muted};
+        portEXIT_CRITICAL(&last_interval_mux);
+        ESP_LOGI(TAG, "TCI interval: client=%s; captured=%" PRIu32 " sent=%" PRIu32
                  " dropped=%" PRIu32 " frames; send avg=%" PRIu32
                  " max=%" PRIu32 " ms; queue max=%" PRIu32 " ms; muted=%" PRIu32 " frames",
-                 captured, sent, dropped, sends ? send_us / sends / 1000 : 0,
-                 send_max / 1000, queue_max / 1000, interval_muted.exchange(0));
+                 peer, captured, sent, dropped, avg_send_ms,
+                 max_send_ms, max_queue_ms, muted);
         if (wifi_err == ESP_OK) {
             ESP_LOGI(TAG, "Wi-Fi RSSI: %d dBm", ap.rssi);
+            maybe_adjust_wifi_tx_power(captured, dropped, avg_send_ms, max_send_ms, ap.rssi);
         } else {
             ESP_LOGW(TAG, "Wi-Fi link status unavailable: %s", esp_err_to_name(wifi_err));
         }
@@ -638,7 +929,11 @@ static esp_err_t on_handshake(httpd_req_t *req)
         return receive_err;
     }
 #endif
+    char peer[sizeof(client_peer)];
+    format_peer_addr(fd, peer, sizeof(peer));
     client_fd.store(fd);
+    set_client_peer(peer);
+    wifi_tx_power_reset.store(true);
     generation.fetch_add(1);
     streaming.store(false);
     audio_drops.store(0);
@@ -675,7 +970,7 @@ static esp_err_t on_handshake(httpd_req_t *req)
     frame.type = HTTPD_WS_TYPE_TEXT;
     frame.payload = reinterpret_cast<uint8_t *>(burst);
     frame.len = std::strlen(burst);
-    ESP_LOGI(TAG, "TCI client connected; K3 VFO A %" PRIu32 " Hz", hz);
+    ESP_LOGI(TAG, "TCI client %s connected; K3 VFO A %" PRIu32 " Hz", peer, hz);
     return httpd_ws_send_frame(req, &frame);
 }
 
@@ -827,6 +1122,13 @@ static esp_err_t on_message(httpd_req_t *req)
                 tci_stop_tx();
                 return ESP_FAIL;
             }
+            if (control.kind == CatControlKind::Mode) {
+                const char *mapped_mode = k3_mode_name(control.value, 0);
+                if (mapped_mode && std::strcmp(cmd + 13, mapped_mode) != 0) {
+                    ESP_LOGW(TAG, "TCI mode %s mapped to K3 %s (MD%" PRIu32 ")",
+                             cmd + 13, mapped_mode, control.value);
+                }
+            }
             if (control.kind == CatControlKind::Ptt && control.value) {
                 if (ptt_requested.load() && tx_source.load() == control.tci_audio) {
                     control.kind = CatControlKind::Query;
@@ -917,7 +1219,7 @@ static esp_err_t on_message(httpd_req_t *req)
 static esp_err_t start_server()
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = 50001;
+    config.server_port = tci_server_port;
     config.close_fn = close_client;
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
     config.recv_wait_timeout = receive_timeout_seconds;
@@ -948,7 +1250,7 @@ static esp_err_t start_server()
     return err;
 }
 
-static bool read_line(char *out, size_t capacity)
+static bool read_line(char *out, size_t capacity, bool echo = true)
 {
     static bool skip_lf = false;
     size_t length = 0;
@@ -969,15 +1271,27 @@ static bool read_line(char *out, size_t capacity)
         if (c == '\r' || c == '\n') {
             skip_lf = (c == '\r');
             out[length] = '\0';
+            if (echo) {
+                std::printf("\n");
+                std::fflush(stdout);
+            }
             return !invalid;
         }
         if (c == '\b' || c == 127) {
             if (length > 0) {
                 --length;
+                if (echo) {
+                    std::printf("\b \b");
+                    std::fflush(stdout);
+                }
             }
         } else if (c >= 32 && c <= 126) {
             if (length + 1 < capacity) {
                 out[length++] = static_cast<char>(c);
+                if (echo) {
+                    std::putchar(c);
+                    std::fflush(stdout);
+                }
             } else {
                 invalid = true;
             }
@@ -1003,11 +1317,319 @@ static void audio_level_work(void *arg)
     xSemaphoreGive(request->done);
 }
 
+static void print_tci_status()
+{
+    const int fd = client_fd.load();
+    char peer[sizeof(client_peer)];
+    get_client_peer(peer, sizeof(peer));
+    std::printf("TCI server: %s; port: %u; client: %s (%s); RX streaming: %s.\n",
+                server.load() ? "running" : "stopped", tci_server_port,
+                fd >= 0 ? peer : "none",
+                fd >= 0 ? "occupied" : "available",
+                streaming.load() ? "enabled" : "disabled");
+    const uint32_t hz = frequency.load();
+    if (hz) {
+        std::printf("K3 VFO A: %" PRIu32 " Hz.\n", hz);
+    } else {
+        std::printf("K3 VFO unavailable; new TCI connections will be refused.\n");
+    }
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!netif) {
+        ESP_LOGE(TAG, "Cannot find Wi-Fi station interface for TCI status");
+        return;
+    }
+    esp_netif_ip_info_t info = {};
+    const esp_err_t err = esp_netif_get_ip_info(netif, &info);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot read TCI IP address: %s", esp_err_to_name(err));
+        return;
+    }
+    if (!esp_netif_is_netif_up(netif) || info.ip.addr == 0) {
+        std::printf("TCI endpoint unavailable: Wi-Fi has no active IPv4 address.\n");
+        return;
+    }
+    std::printf("TCI endpoint: ws://" IPSTR ":%u/\n", IP2STR(&info.ip), tci_server_port);
+}
+
+static void disconnect_tci_client()
+{
+    const auto handle = server.load();
+    const int fd = client_fd.load();
+    if (!handle || fd < 0) {
+        std::printf("No TCI client connected.\n");
+        return;
+    }
+    char peer[sizeof(client_peer)];
+    get_client_peer(peer, sizeof(peer));
+    tci_stop_tx();
+    streaming.store(false);
+    generation.fetch_add(1);
+    (void)shutdown(fd, SHUT_RDWR);
+    const esp_err_t err = httpd_sess_trigger_close(handle, fd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot disconnect TCI client %s: %s", peer, esp_err_to_name(err));
+        return;
+    }
+    std::printf("Disconnecting TCI client %s.\n", peer);
+}
+
+static bool load_wifi_credentials(char *ssid, size_t ssid_size,
+                                  char *password, size_t password_size)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(kWifiNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return false;
+    }
+    size_t ssid_len = ssid_size;
+    size_t pass_len = password_size;
+    const esp_err_t s_err = nvs_get_str(handle, kWifiNvsSsidKey, ssid, &ssid_len);
+    const esp_err_t p_err = nvs_get_str(handle, kWifiNvsPassKey, password, &pass_len);
+    nvs_close(handle);
+    if (s_err != ESP_OK || p_err != ESP_OK ||
+        std::strlen(ssid) == 0 || std::strlen(password) < 8) {
+        std::memset(password, 0, password_size);
+        return false;
+    }
+    return true;
+}
+
+static esp_err_t save_wifi_credentials(const char *ssid, const char *password)
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kWifiNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_str(handle, kWifiNvsSsidKey, ssid);
+    if (err == ESP_OK) {
+        err = nvs_set_str(handle, kWifiNvsPassKey, password);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static esp_err_t clear_wifi_credentials()
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kWifiNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    esp_err_t e1 = nvs_erase_key(handle, kWifiNvsSsidKey);
+    if (e1 == ESP_ERR_NVS_NOT_FOUND) {
+        e1 = ESP_OK;
+    }
+    esp_err_t e2 = nvs_erase_key(handle, kWifiNvsPassKey);
+    if (e2 == ESP_ERR_NVS_NOT_FOUND) {
+        e2 = ESP_OK;
+    }
+    err = (e1 != ESP_OK) ? e1 : e2;
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static bool load_wifi_tx_power_qdbm(int8_t &qdbm)
+{
+    return load_nvs_qdbm(kWifiNvsTxPowerKey, qdbm);
+}
+
+static esp_err_t save_wifi_tx_power_qdbm(int8_t qdbm)
+{
+    return save_nvs_qdbm(kWifiNvsTxPowerKey, qdbm);
+}
+
+static esp_err_t clear_wifi_tx_power_qdbm()
+{
+    return clear_nvs_key(kWifiNvsTxPowerKey);
+}
+
+static void print_wifi_status()
+{
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        std::printf("Wi-Fi SSID: %s; BSSID: %02x:%02x:%02x:%02x:%02x:%02x; ch: %u; RSSI: %d dBm.\n",
+                    reinterpret_cast<const char *>(ap.ssid),
+                    ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                    ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                    ap.primary, ap.rssi);
+    } else {
+        std::printf("Wi-Fi: not associated.\n");
+    }
+    int8_t qdbm = 0;
+    if (esp_wifi_get_max_tx_power(&qdbm) == ESP_OK) {
+        std::printf("Wi-Fi max TX power: %d.%02d dBm (%s; raw=%d quarter-dBm; PHY cap=%d dBm).\n",
+                    qdbm / 4, (qdbm % 4) * 25,
+                    wifi_tx_power_auto.load() ? "auto" : "manual, saved",
+                    qdbm, CONFIG_ESP_PHY_MAX_WIFI_TX_POWER);
+    }
+    std::printf("Note: ESP32-S3 has no software Wi-Fi RX attenuation control (internal AGC only).\n");
+}
+
+static void set_wifi_tx_power_cmd(const char *arg)
+{
+    while (*arg == ' ') {
+        ++arg;
+    }
+    if (std::strcmp(arg, "auto") == 0) {
+        wifi_tx_power_auto.store(true);
+        wifi_auto_saved_qdbm.store(0);
+        wifi_tx_power_reset.store(true);
+        const esp_err_t clear_err = clear_wifi_tx_power_qdbm();
+        if (clear_err != ESP_OK) {
+            ESP_LOGW(TAG, "Could not clear saved Wi-Fi TX power: %s", esp_err_to_name(clear_err));
+        }
+        (void)clear_nvs_key(kWifiNvsAutoTxPowerKey);
+        const esp_err_t err = esp_wifi_set_max_tx_power(80);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Could not reset Wi-Fi TX power to 20 dBm: %s", esp_err_to_name(err));
+        }
+        std::printf("Wi-Fi TX power set to auto (starting at 20.00 dBm; steps 20->14->11->8 dBm on close-range stalls).\n");
+        return;
+    }
+    char *end = nullptr;
+    const long dbm = std::strtol(arg, &end, 10);
+    if (end == arg || *end != '\0' || dbm < 2 || dbm > 20) {
+        ESP_LOGE(TAG, "Invalid TX power; use wifi txpower <2-20|auto>");
+        return;
+    }
+    const int8_t requested = static_cast<int8_t>(dbm * 4);
+    const esp_err_t err = esp_wifi_set_max_tx_power(requested);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to set Wi-Fi TX power: %s", esp_err_to_name(err));
+        return;
+    }
+    wifi_tx_power_auto.store(false);
+    int8_t actual = 0;
+    esp_wifi_get_max_tx_power(&actual);
+    const esp_err_t save_err = save_wifi_tx_power_qdbm(requested);
+    if (save_err != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi TX power applied but not saved to NVS: %s", esp_err_to_name(save_err));
+    }
+    std::printf("Wi-Fi max TX power set to %d.%02d dBm (manual, saved; requested %ld dBm).\n",
+                actual / 4, (actual % 4) * 25, dbm);
+}
+
+static void print_audio_state(const AudioLevelState &state)
+{
+    std::printf("RX software: %u%%. TX USB: %s; ready: %s; controls: %s.\n",
+                state.rx_percent,
+                state.tx_connected ? "connected" : "disconnected",
+                state.tx_ready ? "true" : "false",
+                state.tx_controls_available ? "available" : "unavailable");
+    if (state.tx_connected && state.tx_controls_available) {
+        std::printf("TX last verified: %.4f dB, mute=%s; range %.4f..%.4f dB, step %.4f dB.\n",
+                    state.tx_db / 256.0, state.tx_muted ? "true" : "false",
+                    state.tx_min / 256.0, state.tx_max / 256.0,
+                    state.tx_res / 256.0);
+        if (state.tx_percent >= 0) {
+            std::printf("TX requested/saved: %d%% (not a measured percentage).\n",
+                        state.tx_percent);
+        } else {
+            std::printf("TX hardware unchanged; no saved level request.\n");
+        }
+    }
+}
+
+static void print_full_status(SemaphoreHandle_t done)
+{
+    const uint64_t uptime_s = static_cast<uint64_t>(esp_timer_get_time() / 1000000);
+    std::printf("\n--- DigiBridge Status ---\n");
+    std::printf("Board: %s; uptime: %" PRIu64 " s; heap: %" PRIu32 " (largest %" PRIu32 "); log: %s.\n",
+                digibridge::kBoardName, uptime_s,
+                esp_get_free_heap_size(),
+                static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
+                log_preset_name(current_log_preset));
+    print_wifi_status();
+    print_tci_status();
+    LastTciInterval snap = {};
+    portENTER_CRITICAL(&last_interval_mux);
+    snap = last_tci_interval;
+    portEXIT_CRITICAL(&last_interval_mux);
+    if (snap.valid) {
+        std::printf("Last TCI interval: captured=%" PRIu32 " sent=%" PRIu32
+                    " dropped=%" PRIu32 " frames (total drops=%" PRIu32 " pkts); "
+                    "send avg=%" PRIu32 " max=%" PRIu32 " ms; queue max=%" PRIu32
+                    " ms; muted=%" PRIu32 " frames.\n",
+                    snap.captured, snap.sent, snap.dropped, audio_drops.load(),
+                    snap.avg_send_ms, snap.max_send_ms, snap.max_queue_ms, snap.muted);
+    } else {
+        std::printf("Last TCI interval: none yet.\n");
+    }
+    AudioLevelRequest req = {};
+    req.command.action = AudioLevelAction::Status;
+    req.done = done;
+    const auto handle = server.load();
+    if (handle && httpd_queue_work(handle, audio_level_work, &req) == ESP_OK) {
+        xSemaphoreTake(done, portMAX_DELAY);
+        if (req.result == ESP_OK) {
+            print_audio_state(req.state);
+        } else {
+            std::printf("Audio status unavailable: %s.\n", esp_err_to_name(req.result));
+        }
+    } else {
+        std::printf("Audio status unavailable: TCI server not running.\n");
+    }
+    std::printf("-------------------------\n\n");
+}
+
+static void print_console_help()
+{
+    std::printf(
+        "\n--- DigiBridge Console Help ---\n"
+        "  help | ?                    Show this help menu\n"
+        "  status                      Show rolled-up system, Wi-Fi, TCI, and audio status\n"
+        "  log [off|error|warn|tci|info]\n"
+        "                              Show or set log output (current: %s)\n"
+        "                              off=none, error=errors, warn=warnings+errors,\n"
+        "                              tci=TCI stats + warnings, info=all\n"
+        "  tci                         Show TCI endpoint, client IP, streaming, VFO A\n"
+        "  tci disconnect              Disconnect the active TCI client immediately\n"
+        "  wifi                        Show AP SSID, BSSID, channel, RSSI, TX power\n"
+        "  wifi txpower <2-20|auto>    Pin/save TX power (dBm) or enable auto backoff\n"
+        "  wifi clear                  Erase saved Wi-Fi SSID/password from NVS\n"
+        "  audio                       Show RX software level and TX USB codec state\n"
+        "  audio rx <0-100>            Set/save RX software attenuation (0 mute, 100 full)\n"
+        "  audio tx <0-100>            Set/save TX USB codec volume (0 mute, 1-100 range)\n"
+        "Tip: run 'log off' or 'log error' to keep menus from scrolling off screen.\n\n",
+        log_preset_name(current_log_preset));
+}
+
+static void handle_log_cmd(const char *arg)
+{
+    while (*arg == ' ') {
+        ++arg;
+    }
+    if (*arg == '\0') {
+        std::printf("Log level: %s (options: off | error | warn | tci | info).\n",
+                    log_preset_name(current_log_preset));
+        return;
+    }
+    if (std::strcmp(arg, "off") == 0) {
+        apply_log_preset(LogPreset::Off);
+    } else if (std::strcmp(arg, "error") == 0) {
+        apply_log_preset(LogPreset::Error);
+    } else if (std::strcmp(arg, "warn") == 0) {
+        apply_log_preset(LogPreset::Warn);
+    } else if (std::strcmp(arg, "tci") == 0) {
+        apply_log_preset(LogPreset::Tci);
+    } else if (std::strcmp(arg, "info") == 0) {
+        apply_log_preset(LogPreset::Info);
+    } else {
+        std::printf("Invalid log level '%s'. Use: log [off|error|warn|tci|info]\n", arg);
+        return;
+    }
+    std::printf("Log level set to %s.\n", log_preset_name(current_log_preset));
+}
+
 static void audio_console()
 {
-    std::printf("Audio commands: audio | audio help | audio rx 0-100 | audio tx 0-100\n");
-    std::printf("RX: software attenuation, 100%% unchanged. TX: 0%% mute, 1-100%% codec range.\n");
-    std::printf("Changes are saved automatically; adjust between radio activity cycles.\n");
+    std::printf("Console ready. Type 'help' for commands (use 'log off' to pause log scrolling).\n");
     SemaphoreHandle_t done = xSemaphoreCreateBinary();
     if (!done) {
         ESP_LOGE(TAG, "Cannot create audio console completion semaphore");
@@ -1017,16 +1639,70 @@ static void audio_console()
         char line[48];
         AudioLevelRequest request = {};
         request.done = done;
-        if (!read_line(line, sizeof(line)) ||
-            !parse_audio_level_command(line, request.command)) {
-            ESP_LOGE(TAG, "Invalid audio command; use audio help (integer levels 0-100)");
+        std::printf("> ");
+        std::fflush(stdout);
+        if (!read_line(line, sizeof(line))) {
+            std::printf("Invalid console input; type 'help' for commands.\n");
+            continue;
+        }
+        char *command = line;
+        while (*command == ' ') {
+            ++command;
+        }
+        size_t length = std::strlen(command);
+        while (length && command[length - 1] == ' ') {
+            command[--length] = '\0';
+        }
+        if (length == 0) {
+            continue;
+        }
+        if (std::strcmp(command, "help") == 0 || std::strcmp(command, "?") == 0) {
+            print_console_help();
+            continue;
+        }
+        if (std::strcmp(command, "status") == 0) {
+            print_full_status(done);
+            continue;
+        }
+        if (std::strcmp(command, "log") == 0) {
+            handle_log_cmd("");
+            continue;
+        }
+        if (std::strncmp(command, "log ", 4) == 0) {
+            handle_log_cmd(command + 4);
+            continue;
+        }
+        if (std::strcmp(command, "tci") == 0) {
+            print_tci_status();
+            continue;
+        }
+        if (std::strcmp(command, "tci disconnect") == 0) {
+            disconnect_tci_client();
+            continue;
+        }
+        if (std::strcmp(command, "wifi") == 0) {
+            print_wifi_status();
+            continue;
+        }
+        if (std::strncmp(command, "wifi txpower ", 13) == 0) {
+            set_wifi_tx_power_cmd(command + 13);
+            continue;
+        }
+        if (std::strcmp(command, "wifi clear") == 0) {
+            const esp_err_t clear_err = clear_wifi_credentials();
+            if (clear_err == ESP_OK) {
+                std::printf("Saved Wi-Fi credentials cleared from NVS; reboot to enter new SSID/password.\n");
+            } else {
+                std::printf("Cannot clear Wi-Fi credentials: %s\n", esp_err_to_name(clear_err));
+            }
+            continue;
+        }
+        if (!parse_audio_level_command(command, request.command)) {
+            std::printf("Unknown command '%s'; type 'help' for commands.\n", command);
             continue;
         }
         if (request.command.action == AudioLevelAction::Help) {
-            std::printf("audio: RX percent and last verified TX hardware state\n"
-                        "audio rx N: software RX attenuation (0 silence, 100 unchanged)\n"
-                        "audio tx N: codec TX volume (0 mute, 1-100 quantized dB range)\n"
-                        "Set commands require TX idle and automatically save on success.\n");
+            print_console_help();
             continue;
         }
         esp_err_t err = httpd_queue_work(server.load(), audio_level_work, &request);
@@ -1044,23 +1720,7 @@ static void audio_console()
             request.command.action == AudioLevelAction::Tx) {
             std::printf("Audio level applied and saved.\n");
         }
-        std::printf("RX software: %u%%. TX USB: %s; ready: %s; controls: %s.\n",
-                    request.state.rx_percent,
-                    request.state.tx_connected ? "connected" : "disconnected",
-                    request.state.tx_ready ? "true" : "false",
-                    request.state.tx_controls_available ? "available" : "unavailable");
-        if (request.state.tx_connected && request.state.tx_controls_available) {
-            std::printf("TX last verified: %.4f dB, mute=%s; range %.4f..%.4f dB, step %.4f dB.\n",
-                        request.state.tx_db / 256.0, request.state.tx_muted ? "true" : "false",
-                        request.state.tx_min / 256.0, request.state.tx_max / 256.0,
-                        request.state.tx_res / 256.0);
-            if (request.state.tx_percent >= 0) {
-                std::printf("TX requested/saved: %d%% (not a measured percentage).\n",
-                            request.state.tx_percent);
-            } else {
-                std::printf("TX hardware unchanged; no saved level request.\n");
-            }
-        }
+        print_audio_state(request.state);
     }
 }
 #endif
@@ -1068,8 +1728,11 @@ static void audio_console()
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        ESP_ERROR_CHECK(esp_wifi_connect());
+        if (wifi_auto_reconnect.load()) {
+            ESP_ERROR_CHECK(esp_wifi_connect());
+        }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_has_ip.store(false);
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
         network_up.store(false);
         generation.fetch_add(1);
@@ -1081,17 +1744,24 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
             httpd_sess_trigger_close(server.load(), fd);
         }
 #endif
-        ESP_LOGW(TAG, "Wi-Fi disconnected; retrying");
-        const esp_err_t err = esp_wifi_connect();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Wi-Fi reconnect failed: %s", esp_err_to_name(err));
+        if (wifi_auto_reconnect.load()) {
+            ESP_LOGW(TAG, "Wi-Fi disconnected; retrying");
+            const esp_err_t err = esp_wifi_connect();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Wi-Fi reconnect failed: %s", esp_err_to_name(err));
+            }
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        wifi_has_ip.store(true);
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
         network_up.store(true);
 #endif
+        if (wifi_got_ip_sem) {
+            xSemaphoreGive(wifi_got_ip_sem);
+        }
         const auto *event = static_cast<ip_event_got_ip_t *>(data);
-        ESP_LOGI(TAG, "TCI endpoint ws://" IPSTR ":50001/", IP2STR(&event->ip_info.ip));
+        ESP_LOGI(TAG, "TCI endpoint ws://" IPSTR ":%u/",
+                 IP2STR(&event->ip_info.ip), tci_server_port);
         int8_t tx_power = 0;
         const esp_err_t power_err = esp_wifi_get_max_tx_power(&tx_power);
         if (power_err == ESP_OK) {
@@ -1104,33 +1774,85 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
+static bool prompt_wifi_credentials(char *ssid, size_t ssid_size,
+                                    char *password, size_t password_size,
+                                    bool allow_empty_ssid)
+{
+    esp_log_level_set("*", ESP_LOG_NONE);
+    for (;;) {
+        if (allow_empty_ssid) {
+            std::printf("\nWi-Fi SSID (saved to NVS; press Enter to keep retrying): ");
+        } else {
+            std::printf("\nWi-Fi SSID (serial input; saved to NVS): ");
+        }
+        std::fflush(stdout);
+        const bool ssid_ok = read_line(ssid, ssid_size);
+        if (allow_empty_ssid && ssid_ok && std::strlen(ssid) == 0) {
+            std::printf("\n");
+            apply_log_preset(current_log_preset);
+            return false;
+        }
+        std::printf("\nWi-Fi WPA2 password (not echoed; saved to NVS): ");
+        std::fflush(stdout);
+        const bool password_ok = read_line(password, password_size, false);
+        std::printf("\n");
+        if (ssid_ok && password_ok && std::strlen(ssid) > 0 &&
+            std::strlen(password) >= 8) {
+            const esp_err_t save_err = save_wifi_credentials(ssid, password);
+            apply_log_preset(current_log_preset);
+            if (save_err != ESP_OK) {
+                ESP_LOGW(TAG, "Could not save Wi-Fi credentials to NVS: %s",
+                         esp_err_to_name(save_err));
+            } else {
+                ESP_LOGI(TAG, "Saved Wi-Fi credentials for '%s' to NVS", ssid);
+            }
+            return true;
+        }
+        std::memset(password, 0, password_size);
+        std::printf("Invalid ASCII input or SSID/password length (password >= 8 chars); try again.\n");
+    }
+}
+
 static void network_task(void *)
 {
+    if (!uart_is_driver_installed(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM))) {
+        const esp_err_t uart_err = uart_driver_install(
+            static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM), 256, 0, 0, nullptr, 0);
+        if (uart_err == ESP_OK) {
+            uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
+        } else {
+            ESP_LOGW(TAG, "UART RX driver install failed (%s); using polling stdin",
+                     esp_err_to_name(uart_err));
+        }
+    }
     if (uart_vfs_dev_port_set_rx_line_endings(CONFIG_ESP_CONSOLE_UART_NUM,
                                                ESP_LINE_ENDINGS_LF) != 0) {
         ESP_LOGE(TAG, "Cannot configure serial input line endings");
         vTaskDelete(nullptr);
         return;
     }
-    char ssid[33];
-    char password[64];
-    for (;;) {
-        std::printf("\nWi-Fi SSID (serial input; not saved): ");
-        std::fflush(stdout);
-        const bool ssid_ok = read_line(ssid, sizeof(ssid));
-        std::printf("\nWi-Fi WPA2 password (not echoed or saved): ");
-        std::fflush(stdout);
-        const bool password_ok = read_line(password, sizeof(password));
-        std::printf("\n");
-        if (ssid_ok && password_ok && std::strlen(ssid) > 0 &&
-            std::strlen(password) >= 8) {
-            break;
-        }
-        std::memset(password, 0, sizeof(password));
-        ESP_LOGE(TAG, "Invalid ASCII input or SSID/password length; try again");
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_err);
+
+    wifi_got_ip_sem = xSemaphoreCreateBinary();
+    if (!wifi_got_ip_sem) {
+        ESP_LOGE(TAG, "Cannot create Wi-Fi connect semaphore");
+        vTaskDelete(nullptr);
+        return;
     }
 
-    ESP_ERROR_CHECK(nvs_flash_init());
+    char ssid[33] = {};
+    char password[64] = {};
+    if (load_wifi_credentials(ssid, sizeof(ssid), password, sizeof(password))) {
+        ESP_LOGI(TAG, "Restored Wi-Fi SSID '%s' from NVS (use 'wifi clear' to change)", ssid);
+    } else {
+        prompt_wifi_credentials(ssid, sizeof(ssid), password, sizeof(password), false);
+    }
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     if (!esp_netif_create_default_wifi_sta()) {
@@ -1158,7 +1880,63 @@ static void network_task(void *)
         vTaskDelete(nullptr);
         return;
     }
+    wifi_auto_reconnect.store(true);
     ESP_ERROR_CHECK(esp_wifi_start());
+    int8_t saved_qdbm = 0;
+    if (load_wifi_tx_power_qdbm(saved_qdbm)) {
+        wifi_tx_power_auto.store(false);
+        const esp_err_t pwr_err = esp_wifi_set_max_tx_power(saved_qdbm);
+        if (pwr_err == ESP_OK) {
+            ESP_LOGI(TAG, "Restored manual Wi-Fi max TX power %d.%02d dBm from NVS",
+                     saved_qdbm / 4, (saved_qdbm % 4) * 25);
+        } else {
+            ESP_LOGW(TAG, "Could not apply saved Wi-Fi TX power: %s", esp_err_to_name(pwr_err));
+        }
+    } else {
+        wifi_tx_power_auto.store(true);
+        int8_t auto_qdbm = 0;
+        if (load_nvs_qdbm(kWifiNvsAutoTxPowerKey, auto_qdbm)) {
+            wifi_auto_saved_qdbm.store(auto_qdbm);
+            wifi_tx_power_reset.store(true);
+            const esp_err_t pwr_err = esp_wifi_set_max_tx_power(auto_qdbm);
+            if (pwr_err == ESP_OK) {
+                ESP_LOGI(TAG, "Wi-Fi TX power mode: auto (restored last resolved %d.%02d dBm from NVS)",
+                         auto_qdbm / 4, (auto_qdbm % 4) * 25);
+            } else {
+                ESP_LOGW(TAG, "Could not apply saved auto Wi-Fi TX power: %s", esp_err_to_name(pwr_err));
+            }
+        } else {
+            ESP_LOGI(TAG, "Wi-Fi TX power mode: auto (steps down 20->14->11->8 dBm on close-range stalls)");
+        }
+    }
+
+    // Verify initial Wi-Fi connection; if it fails within 15 s, prompt for new credentials.
+    while (!wifi_has_ip.load()) {
+        if (xSemaphoreTake(wifi_got_ip_sem, pdMS_TO_TICKS(15000)) == pdTRUE || wifi_has_ip.load()) {
+            break;
+        }
+        wifi_auto_reconnect.store(false);
+        esp_wifi_disconnect();
+        std::printf("\nWi-Fi did not connect to '%s' within 15 s.\n", ssid);
+        char new_ssid[33] = {};
+        if (!prompt_wifi_credentials(new_ssid, sizeof(new_ssid), password, sizeof(password), true)) {
+            std::printf("Continuing Wi-Fi reconnect to '%s' in background...\n", ssid);
+            wifi_auto_reconnect.store(true);
+            esp_wifi_connect();
+            break;
+        }
+        std::snprintf(ssid, sizeof(ssid), "%s", new_ssid);
+        wifi_config_t new_cfg = {};
+        std::memcpy(new_cfg.sta.ssid, ssid, std::strlen(ssid));
+        std::memcpy(new_cfg.sta.password, password, std::strlen(password));
+        new_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        std::memset(password, 0, sizeof(password));
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &new_cfg));
+        std::memset(&new_cfg, 0, sizeof(new_cfg));
+        xSemaphoreTake(wifi_got_ip_sem, 0);
+        wifi_auto_reconnect.store(true);
+        ESP_ERROR_CHECK(esp_wifi_connect());
+    }
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
     audio_console();
 #endif

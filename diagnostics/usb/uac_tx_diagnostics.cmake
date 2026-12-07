@@ -271,6 +271,7 @@ uac_diag_replace([=[    iface->state = UAC_INTERFACE_STATE_READY;
         if (iface->iface_alt[iface->cur_alt].interval != 1) {
             ESP_LOGW(TAG, "TX USB timing budgets assume Full-Speed one-ms packets");
         }
+#if CONFIG_DIGIBRIDGE_UAC_TX_VERBOSE_DUMP
         for (uint32_t i = 0; i < timing->event_count; ++i) {
             const uac_tx_timing_event_t *event = &timing->events[i];
             ESP_LOGI(TAG, "TX USB timing event: kind=%u at_us=%" PRId64
@@ -298,6 +299,7 @@ uac_diag_replace([=[    iface->state = UAC_INTERFACE_STATE_READY;
                          event->sequence, event->ring_bytes);
             }
         }
+#endif
         if (timing->window_overflow_events) {
             ESP_LOGW(TAG, "TX USB timing window range exceeded; later events are not retained");
         }

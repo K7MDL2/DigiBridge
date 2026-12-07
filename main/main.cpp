@@ -8,7 +8,7 @@
 #include <atomic>
 #endif
 
-#include "driver/gpio.h"
+#include "board_config.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -299,10 +299,10 @@ extern "C" void app_main()
 {
 #if CONFIG_DIGIBRIDGE_TCI_RX
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
-    ESP_LOGW(TAG, "TCI K3 tuning/mode enabled; CAT polling every %" PRIu32 " ms; PTT %s",
+    ESP_LOGI(TAG, "TCI K3 tuning/mode enabled; CAT polling every %" PRIu32 " ms; PTT %s",
              cat_poll_ms,
 #if CONFIG_DIGIBRIDGE_TCI_PTT
-             "EXPERIMENTAL");
+             "enabled");
 #else
              "disabled");
 #endif
@@ -312,30 +312,14 @@ extern "C" void app_main()
         return;
     }
 #else
-    ESP_LOGI(TAG, "Receive-only TCI prototype: K3 FA; queries, no TX or tuning writes");
+    ESP_LOGI(TAG, "Receive-only TCI mode: K3 FA; queries, no TX or tuning writes");
 #endif
 #elif CONFIG_DIGIBRIDGE_K3_CAT_TEST
-    ESP_LOGI(TAG, "USB diagnostic: one K3 FA; read query per connection");
+    ESP_LOGI(TAG, "CAT diagnostic: one K3 FA; read query per connection");
 #else
-    ESP_LOGI(TAG, "USB diagnostic: no CAT commands or audio are transmitted");
+    ESP_LOGI(TAG, "USB host idle mode: no CAT commands or audio are transmitted");
 #endif
-#if CONFIG_DIGIBRIDGE_ESP32_S3_USB_OTG
-    const gpio_config_t board_outputs = {
-        .pin_bit_mask = (1ULL << 12) | (1ULL << 13) | (1ULL << 17) | (1ULL << 18),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ESP_ERROR_CHECK(gpio_config(&board_outputs));
-    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_12, 0));
-    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_13, 0));
-    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_17, 0));
-    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_18, 1));
-    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_12, 1));
-    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_17, 1));
-    ESP_LOGI(TAG, "USB host selected; current-limited power supplied from USB_DEV");
-#endif
+    digibridge::board_init_usb_host(TAG);
     disconnect_queue = xQueueCreate(1, sizeof(bool));
     if (!disconnect_queue) {
         ESP_LOGE(TAG, "Could not create disconnect queue");

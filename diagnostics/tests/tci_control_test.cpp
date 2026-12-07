@@ -79,7 +79,25 @@ int main()
     }
     assert(parse_tci_control("modulation:0,digu", control) && control.value == 6);
     assert(parse_tci_control("modulation:0,digl", control) && control.value == 9);
-    assert(!parse_tci_control("modulation:0,wfm", control));
+    const struct {
+        const char *name;
+        unsigned mode;
+    } mode_cases[] = {
+        {"lsb", 1}, {"usb", 2}, {"cw", 3}, {"nfm", 4}, {"am", 5},
+        {"digu", 6}, {"digl", 9}, {"sam", 5}, {"dsb", 5},
+        {"wfm", 4}, {"fm", 4},
+    };
+    for (const auto &test : mode_cases) {
+        char request[32];
+        std::snprintf(request, sizeof(request), "modulation:0,%s", test.name);
+        assert(parse_tci_control(request, control));
+        assert(control.kind == CatControlKind::Mode && control.value == test.mode);
+    }
+    for (const char *bad : {"modulation:0,", "modulation:0,unknown",
+                            "modulation:0,samjunk", "modulation:0,wfm,extra",
+                            "modulation:1,sam"}) {
+        assert(!parse_tci_control(bad, control));
+    }
     assert(parse_tci_control("trx:0,true,tci", control) && control.value && control.tci_audio);
     assert(parse_tci_control("trx:0,true", control) && control.value && !control.tci_audio);
     assert(parse_tci_control("trx:0,false", control) && !control.value);

@@ -1,12 +1,10 @@
 # DigiBridge
 
-DigiBridge is an experimental ESP32-S3 TCI server that bridges a DigiRig Mobile's
+DigiBridge is an ESP32-S3 TCI server that bridges a DigiRig Mobile's
 USB CAT serial and bidirectional audio to a conventional radio over Wi-Fi.
-The current hardware validation uses an ESP32-S3-USB-OTG board and Elecraft K3.
-Other boards and radios are not yet qualified.
-
-This is a private development repository for short-term board comparisons and
-Linux testing, not a production release.
+The initial hardware validation used an ESP32-S3-USB-OTG board and Elecraft K3;
+ESP32-S3-DevKitC-1 board support is now selectable in `menuconfig` alongside
+ESP32-S3-USB-OTG. Other boards and radios are not yet qualified.
 
 ## Current capabilities and limits
 
@@ -34,10 +32,10 @@ safely inhibited until the entire hardware/radio configuration is verified.
 
 | Location | Purpose |
 | --- | --- |
-| [main](main) | Working USB, CAT, TCI and audio application code |
-| [config](config) | Board and application profiles, not test experiments |
-| [diagnostics](diagnostics/README.md) | Test profiles, diagnostic Kconfig, USB instrumentation and host tools/tests |
-| [docs/development.md](docs/development.md) | Detailed design history, measurements and qualification records |
+| [main](main) | Application entry point (`main.cpp`), board config (`board_config.h`), USB, CAT, TCI and audio code |
+| [config](config) | Board (`sdkconfig.devkitc1`, `sdkconfig.otg`) and application profiles |
+| [diagnostics](diagnostics/README.md) | Retained diagnostic/experimental profiles, Kconfig, USB instrumentation and host tools/tests |
+| [docs/development.md](docs/development.md) | Changelog, design history, measurements and qualification records |
 
 ESP-IDF entry files, the base [sdkconfig.defaults](sdkconfig.defaults), dependency
 lock and partition tables remain at the root. Local builds, generated
@@ -50,7 +48,11 @@ extension to configure and build. Choose an isolated build directory and
 generated configuration for each profile; defaults do not override an existing
 generated configuration.
 
-For **receive-only TCI on the tested USB-OTG board**, set:
+For **TCI RX and TX on ESP32-S3-DevKitC-1**, select `ESP32-S3-DevKitC-1` under
+**DigiBridge -> Target board** (or layer [config/sdkconfig.devkitc1](config/sdkconfig.devkitc1)
+with [config/sdkconfig.tci-rx](config/sdkconfig.tci-rx) and [config/sdkconfig.tci-tx](config/sdkconfig.tci-tx)).
+
+For **receive-only TCI on the ESP32-S3-USB-OTG board**, set:
 
 ```json
 {
@@ -66,18 +68,28 @@ For **receive-only TCI on the tested USB-OTG board**, set:
 
 Append [config/sdkconfig.tci-control](config/sdkconfig.tci-control) for tuning
 and mode control without PTT/TX audio. Instead append
-[config/sdkconfig.tci-tx](config/sdkconfig.tci-tx) to explicitly enable
-experimental PTT/TX audio and half-duplex network receive muting.
+[config/sdkconfig.tci-tx](config/sdkconfig.tci-tx) to enable CAT PTT, TCI
+transmit audio, and half-duplex network receive muting.
 
-Kconfig exposes application settings under **DigiBridge** and test settings
-under **DigiBridge -> Diagnostics and scheduling experiments**. Test presets
-live in [diagnostics/config](diagnostics/config); their existing symbol names,
-dependencies and default-off safety gates are preserved.
+Kconfig separates normal production settings from diagnostics:
 
-The base configuration alone builds the initial USB-host diagnostic, not a
-TCI server. It defaults to a 16 MB flash/OTA layout. The USB-OTG profile selects
-the tested board's 8 MB layout and GPIO-controlled host power; **do not apply
-that board profile to a stock DevKitC-1 or another board**.
+* **DigiBridge**: target board (`ESP32-S3-DevKitC-1` or `ESP32-S3-USB-OTG`),
+  TCI RX audio, CAT frequency/mode control, CAT PTT, TCI TX audio, and
+  half-duplex RX muting.
+* **DigiBridge -> Diagnostics**: retained bench diagnostics and experiments,
+  grouped into **CAT and audio bench diagnostics**, **Synthetic audio
+  diagnostics**, and **USB and scheduling experiments**. Test presets live in
+  [diagnostics/config](diagnostics/config); their existing symbol names,
+  dependencies, and default-off safety gates are preserved.
+
+The base configuration alone builds USB-host idle mode without TCI enabled and
+defaults to `partitions.csv` (16 MB flash default in `sdkconfig.defaults`).
+The `config/sdkconfig.devkitc1` profile selects `ESP32-S3-DevKitC-1` (no
+software host VBUS/mux GPIOs, UART0 console only with secondary USB-Serial/JTAG
+disabled) and `partitions.csv`. The `config/sdkconfig.otg` profile selects
+`ESP32-S3-USB-OTG` with its 8 MB layout (`partitions-otg.csv`) and
+GPIO-controlled host power; **do not apply `config/sdkconfig.otg` to a stock
+DevKitC-1 or another board**.
 
 Before flashing, verify flash/PSRAM, partition table, native USB routing and
 VBUS supply. A full flash can replace the bootloader and partition table;
@@ -114,18 +126,49 @@ in a monitored startup. TX hardware attenuation was verified (-28.375 to
 verification. Serial controls and reboot restoration are now bench-verified;
 Linux execution remains untested.
 
-## Serial audio levels
+## Serial console commands
 
 In the TX-enabled profile, after entering Wi-Fi credentials privately, use:
 
 ```text
+help
+status
+log off
+log error
+log warn
+log tci
+log info
+tci
+tci disconnect
+wifi
+wifi txpower 2-20
+wifi txpower auto
+wifi clear
 audio
-audio help
 audio rx 50
 audio tx 70
 ```
 
-These examples **change and save levels**. RX is software attenuation:
+`help` (or `?`) displays all console commands. `status` prints a rolled-up
+snapshot of board/uptime/heap/log level, Wi-Fi, TCI endpoint/client/last
+interval, and audio RX/TX state. `log [off|error|warn|tci|info]`
+controls background log verbosity so console output and menus do not scroll off
+screen (`off` suppresses all logs; `error` shows errors only; `warn` shows
+warnings and errors; `tci` shows `tci_rx` info plus warnings/errors; `info`
+shows all logs). `tci` prints the server endpoint, connected client IP:port,
+streaming state, and K3 VFO status. `tci disconnect` immediately drops the
+active TCI client connection. `wifi` shows the associated AP, BSSID, channel,
+RSSI, and Wi-Fi TX power mode/limit; `wifi txpower N` pins and saves the Wi-Fi
+max TX power (2-20 dBm); `wifi txpower auto` enables automatic close-range
+backoff (`20 -> 14 -> 11 -> 8 dBm` when `RSSI >= -45 dBm` and TCI audio drops
+exceed 20% with `send` stalls, reverting if ineffective and stepping back up if
+`RSSI <= -70 dBm`); `wifi clear` erases saved Wi-Fi SSID/password from NVS so
+the next boot prompts for new credentials. Wi-Fi credentials entered on first
+boot are saved to NVS and restored automatically on subsequent boots; if Wi-Fi
+does not connect within 15 seconds on boot, the console automatically prompts
+for new credentials (with background logs muted while typing).
+
+The `audio` examples **change and save levels**. RX is software attenuation:
 0% silence, 100% unchanged. TX is USB codec control: 0% mute, 1-100%
 quantized within the device's reported dB range; 100% is its maximum, not
 the previous setting. Successful changes are saved in NVS and restored

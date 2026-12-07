@@ -111,9 +111,10 @@ inline bool parse_tci_control(const char *text, CatControl &control)
     if (std::strncmp(text, "modulation:0,", 13) == 0) {
         control.kind = CatControlKind::Mode;
         const char *name = text + 13;
-        const char *names[] = {"lsb", "usb", "cw", "nfm", "am", "digu", "digl"};
-        const unsigned modes[] = {1, 2, 3, 4, 5, 6, 9};
-        for (unsigned i = 0; i < 7; ++i) {
+        const char *names[] = {"lsb", "usb", "cw", "nfm", "am", "digu", "digl",
+                               "sam", "dsb", "wfm", "fm"};
+        const unsigned modes[] = {1, 2, 3, 4, 5, 6, 9, 5, 5, 4, 4};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
             if (std::strcmp(name, names[i]) == 0) {
                 control.value = modes[i];
                 return true;

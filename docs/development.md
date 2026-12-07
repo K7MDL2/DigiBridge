@@ -3,7 +3,39 @@
 This preserves the engineering history, including earlier limitations and
 subsequent test results. Start with the [project README](../README.md) for the
 current overview. Build commands below are run from the repository root;
-profiles under `diagnostics/config` are experiments, not production defaults.
+profiles under `diagnostics/config` are diagnostics and experiments, not
+production defaults.
+
+## 2026-12-06: Production layout, `main.cpp` rename, and ESP32-S3-DevKitC-1 board selection
+
+* Renamed the application entry point from `main/usb_diagnostic.cpp` to
+  `main/main.cpp` and the CMake project from `digibridge_usb_diagnostic` to
+  `digibridge`.
+* Added **DigiBridge -> Target board** (`choice DIGIBRIDGE_BOARD`) in
+  `main/Kconfig.projbuild` with `ESP32-S3-DevKitC-1` (default) and
+  `ESP32-S3-USB-OTG` (preserving `CONFIG_DIGIBRIDGE_ESP32_S3_USB_OTG`).
+* Isolated board USB host / pinout initialization into `main/board_config.h`:
+  `ESP32-S3-DevKitC-1` uses native USB host on GPIO19/20 and UART0 console
+  (GPIO43/44) with no software host VBUS power-control or USB mux GPIOs;
+  `ESP32-S3-USB-OTG` retains GPIO12/13/17/18 mux and current-limited host power.
+* Added `config/sdkconfig.devkitc1` (`CONFIG_DIGIBRIDGE_BOARD_ESP32_S3_DEVKITC_1=y`,
+  UART0 primary console with `CONFIG_ESP_CONSOLE_SECONDARY_NONE=y`, and
+  `partitions.csv`).
+* Promoted normal TCI RX/TX and CAT settings in `main/Kconfig.projbuild` out of
+  experimental wording, and reorganized all retained diagnostic and experimental
+  options under **DigiBridge -> Diagnostics** (**CAT and audio bench
+  diagnostics**, **Synthetic audio diagnostics**, and **USB and scheduling
+  experiments**) in `diagnostics/Kconfig` without changing symbol names.
+* Added TCI client `IP:port` display to `tci` status and `TCI interval:` logs,
+  plus `tci disconnect` to drop an active client immediately.
+* Added NVS persistence for Wi-Fi SSID/password (`wifi_cfg`, cleared with
+  `wifi clear`) and Wi-Fi TX power control (`wifi`, `wifi txpower <2-20|auto>`).
+  On ESP32-S3-DevKitC-1 (N16R8, bridged USB-OTG 5 V jumper powering DigiRig
+  Mobile, RSSI `-29` to `-31 dBm`), lowering Wi-Fi TX power from `20 dBm` to
+  `8 dBm` eliminated ~85-95% TCI RX audio packet drops (`send avg` dropped from
+  `169-284 ms` to `5 ms`, `max` from `1.9-4.1 s` to `10 ms`, `0` dropped frames).
+  Auto TX-power mode now steps `20 -> 14 -> 11 -> 8 dBm` on that close-range
+  stall signature, reverts if ineffective, and steps back up at `RSSI <= -70 dBm`.
 
 DigiBridge is an exploratory TCI server for connecting a conventional radio's
 CAT and audio through a DigiRig Mobile. Hardware and protocol choices are not
@@ -90,8 +122,29 @@ TCI radio-monitor audio while transmitting; USB capture continues, and CAT-only
 PTT does not mute network RX.
 
 * `vfo:0,0,<Hz>` writes K3 `FA` with eleven frequency digits.
-* `modulation:0,<mode>` supports `lsb`, `usb`, `cw`, `nfm`, `am`, `digu`,
-  and `digl`. Digital mode selection uses DATA A (`DT0`), not direct FSK/PSK.
+* `modulation:0,<mode>` covers every TCI mode token emitted by SDRoxide,
+  plus its `fm` alias. The K3 mappings are:
+
+  | TCI mode | K3 mode | CAT selection |
+  | --- | --- | --- |
+  | `lsb` | LSB | `MD1;` |
+  | `usb` | USB | `MD2;` |
+  | `cw` | CW | `MD3;` |
+  | `nfm`, `fm`, `wfm` | FM | `MD4;` |
+  | `am`, `sam`, `dsb` | AM | `MD5;` |
+  | `digu` | DATA A, upper sideband | `MD6;` and `DT0;` |
+  | `digl` | DATA A, lower sideband | `MD9;` and `DT0;` |
+
+  SAM/DSB select AM and WFM selects FM as the closest available K3 modes;
+  noncanonical mappings are logged. These requests no longer fail mode
+  parsing and disconnect TCI. Status still reports actual radio readback
+  (`am` or `nfm`), not the requested approximation.
+  SDRoxide already maps DRM to `am`, ISB to `dsb`, HD Radio and other
+  wideband modes to `wfm`, and its digital modes to `digu`/`digl`.
+  These mappings do not add synchronous detection, independent sidebands,
+  wideband reception, or HD Radio capability; client bandwidth/capability
+  gating still applies. Unknown or malformed mode requests remain rejected.
+  Digital selection uses DATA A (`DT0`), not direct FSK/PSK.
   CW reverse is reported as `cw`; TCI does not distinguish it here.
 * `trx:0,true` requests CAT PTT without network audio; `trx:0,true,tci`
   additionally enables TCI audio. `trx:0,false` requests RX.
@@ -2155,6 +2208,14 @@ serial task now stays alive after private Wi-Fi setup and accepts `audio`,
 to the separate `audio_levels` NVS namespace, and saved levels are restored
 before TX readiness. Missing settings do not impose a new hardware level.
 
+The TX-enabled console also accepts `tci` at any time after Wi-Fi provisioning.
+It prints the current `ws://<IPv4>:50001/` endpoint, server state, client-slot
+occupancy, RX streaming state and K3 VFO availability. It reports when no active
+IPv4 address is available rather than showing a stale endpoint. The port is fixed
+at 50001; the address comes from Wi-Fi DHCP and can change after reconnecting.
+This read-only command does not open a test connection, change settings or
+interrupt the existing client. It is also listed by `audio help`.
+
 TX controls query a fresh valid range through a build-local UAC adapter,
 apply dB/mute, verify real readbacks, and only then persist the requested
 level. Failures attempt verified hardware rollback; failed rollback disables
@@ -2222,6 +2283,73 @@ to CP210x CAT serial in the surrounding logs, not the C-Media audio device.
 The UAC driver correctly ignores it and the serial driver opens it normally.
 USB addresses are transient; the VID/PID logs identify the function.
 
+### Normal-priority-5 startup comparison (2026-12-05)
+
+After explicit operator approval with RF inhibited, SDRoxide disconnected
+and the monitor closed, the 920,464-byte normal-priority-5 app
+(`6fb0461b171d63f6f51e2dcd8f5e196b10abe43c77fed1d6039153ad6edc8e70`)
+was flashed only at `0x10000`; written-data hash verification passed.
+The IDE required a local bootloader artifact for preflight, so that artifact
+was built, but neither bootloader nor partition table was flashed.
+Startup at 05:22:10 opened both 48 kHz audio interfaces and CP210x.
+RX software restored 90%; the operator confirmed intentionally changing
+RX to 90% before flashing. TX restored 90%, -2.5 dB, unmuted.
+The first approximately 20 seconds of RX capture reported zero timeouts.
+This verifies startup and saved-state restoration, not network audio,
+RF TX quality, endurance or equivalence to priority 20.
+Temporary IDE settings were restored and the monitor handed to the operator.
+
+### TX-to-RX stutter: controlled logging-only comparison
+
+The operator reports noise/quiet/uneven noise on SDRoxide during TX-to-RX.
+In the supplied priority-5 log, RX forwarding resumed at 603268 ms,
+520 ms before K3 TQ confirmed RX at 603788 ms. The synchronous UAC suspend
+timing dump ran from approximately 603278 to 604758 ms (1.49 seconds).
+The following RX interval reported an 803 ms queue maximum and 20,160
+dropped samples (420 ms); TX underruns and reported USB failures were zero.
+These observations implicate handoff latency but do not prove a single cause.
+The operator attributes the separate random chirp heard directly on the
+K3 to a strong FT8 station starting early; it is not evidence of relay chatter.
+
+The first controlled change adds default-off `DIGIBRIDGE_UAC_TX_VERBOSE_DUMP`
+for bulk UAC per-event/per-window output. Compact summaries/errors and timing
+collection remain enabled. Priorities, buffering and RX mute timing are
+unchanged. The isolated normal-priority-5 build passed, 919,888 bytes,
+SHA256 `2d60f39489c4c34fbd58d2eaa5a87f24621e801c041c894f062f54f2691e687d`.
+Image checks confirmed bulk event/window log strings absent and compact
+summary strings present; the previous normal image contained both bulk log
+formats. After separate operator approval with RF inhibited, SDRoxide
+disconnected and monitor closed, this image was flashed app-only at
+`0x10000`, with written-data hash verification passing. Startup at 05:40:49
+restored RX 90% and TX 90%, -2.5 dB, unmuted; both 48 kHz audio interfaces
+and CP210x opened. Bootloader and partition table were preserved.
+Managed USB fingerprints and dependency lock remain unchanged; temporary
+IDE settings were restored and the monitor handed to the operator.
+The operator subsequently reported clean TX-to-RX audio. Two shared handoffs
+at 05:43:59 and 05:44:28 completed from RX forwarding resume to output
+suspended in 90 ms and 70 ms, respectively, versus approximately 1.49 seconds
+before. Following RX intervals reported zero dropped samples with queue
+maxima 80 ms and 21 ms, versus 803 ms and 20,160 dropped samples previously.
+Both TX summaries reported zero underruns and zero USB failures, skips,
+bad/short packets, submission errors, starvation and short ring pops.
+RX capture timeouts stayed zero; subsequent unmuted intervals delivered all
+captured samples. Bulk timing records were absent and summaries remained.
+This controlled logging-only comparison strongly supports the synchronous
+dump as the cause of the observed stutter; priority stayed 5.
+RX forwarding still resumed approximately 520 ms before K3 TQ confirmed RX,
+but no audible stutter was reported in these comparisons. No mute-timing
+change is justified by these results. This is not endurance or independent
+RF waveform validation. Timing-summary `dropped` values count unretained
+diagnostic events, not dropped audio samples.
+
+### TODO: SDRoxide S-meter comparison and calibration
+
+Investigate why SDRoxide reads above S9+40 dB with DigiBridge/K3. Compare
+against another TCI server such as deskHPSDR, identify the client's meter
+input and supported calibration controls, and determine calibration for the
+DigiBridge/K3 combination. Account for RX software attenuation and radio/
+codec levels; audio amplitude alone is not calibrated RF signal strength.
+
 ### TODO: SDRoxide connection test while a link is active
 
 The operator reports that **Test connection** fails for an already active
@@ -2231,12 +2359,96 @@ link. The supplied screenshot shows endpoint `192.168.2.28:50001` and:
 Failed: read error: WebSocket protocol error: Connection reset without closing handshake
 ```
 
-Investigate whether the test opens a second client rejected by DigiBridge's
-one-client limit, or whether probe/server WebSocket close handling is faulty.
-These are hypotheses, not an established cause. Confirm the current live
-endpoint before reproduction; do not assume the previous hotspot address.
-The test should report a useful result without disrupting the active receiver
-or FT8 stream. No extra connection or live test was initiated for this report.
+Confirmed by source inspection and the operator's 2026-12-05 18:44:48 PST
+bridge log: SDRoxide's test opens a separate, short-lived WebSocket. DigiBridge
+rejects it while its one client slot is occupied. The warning combines this
+case with unavailable K3 VFO state; it does not by itself establish a CAT fault.
+Closing the rejected socket does not clear the established client's slot.
+This operator-triggered probe rejection is separate from spontaneous error-997
+disconnects and should not count as a failed v2 receive-readiness endurance test.
+
+With no active client and a known K3 VFO, the current test should return a
+connected summary such as `DigiBridge  [ExpertSDR3,1.9]`. No IQ rate is expected
+for this audio-only server. This checks the handshake/status burst, not audio,
+CAT operation or RF, and does not apply the interface settings.
+
+Next planned item after the current v2 endurance check: make **Test connection**
+recognize an existing live connection to the same endpoint and report its
+actual connection/negotiated status without opening a competing client.
+The current UI leaves the test available while connected and reports a generic
+red protocol failure, with no explanation that its extra probe was rejected.
+That makes a healthy active link look faulty and must be corrected in the
+test behavior/result, not by relaxing DigiBridge's client limit.
+Distinguish an occupied server from unavailable radio state or genuine link
+failure; do not return a fabricated success. Keep fresh probes for different
+endpoints and preserve the one-client bridge limit. The test must not disrupt
+the active receiver or FT8 stream. No automated probe, client restart or
+runtime change was made for this report.
+
+### TODO: Icom CI-V radio support
+
+Focus radio-specific CI-V backends on radios without suitable native
+network control/audio:
+
+- IC-7300, original model only.
+- IC-9100 and IC-7100.
+
+Exclude IC-705 (native Wi-Fi remote operation), IC-9700 and IC-7300 Mk2
+(native LAN remote operation). These radios already have network control/
+audio paths and do not need this project's serial/analog-to-TCI bridge.
+IC-905 is also excluded by the operator's scope decision in favor of
+existing solutions; its controller/RF-unit cable is not being treated as
+proof of a general-purpose PC network control/audio interface.
+
+Network-equipped radios could benefit from GPIO, but a GPIO-only use would
+place the TCI/control path alongside existing network control. Do not add
+that parallel integration to this project's TODOs: existing band decoders
+and USB HID relays can provide external control instead. Native networking
+does not imply native TCI; use the available client/software solutions.
+These include wfview, RS-BA1 and SDRoxide's network-radio sources, according
+to each solution's actual radio/protocol support.
+
+References for native networking:
+[IC-705](https://www.icomjapan.com/lineup/products/IC-705/),
+[IC-9700](https://www.icomjapan.com/lineup/products/IC-9700/) and
+[IC-7300 Mk2](https://www.icomjapan.com/lineup/products/IC-7300MK2/).
+
+Use [wfview source](https://github.com/wf-group/wfview/), SDRoxide and Hamlib
+as references. Review the operator's local band-decoder projects first:
+these already contain CI-V work, including
+IC-705 and IC-905 support. Those remain implementation references, not
+target radios. Reuse verified framing, addressing, BCD frequency encoding
+and state handling where applicable; verify each target radio's command
+set rather than assuming interchangeability.
+
+The operator also has working Bluetooth CI-V access for the IC-705 in the
+serial CI-V project. Review that transport/framing implementation as prior
+art; verify its Bluetooth profile and radio-specific coverage before reuse.
+This is a source reference, not a reinstatement of IC-705 as a target.
+
+Map supported frequency, mode/data, PTT, RF power, VFO/split and telemetry
+to TCI with acknowledgements/readback and radio-specific limits. This is a
+planned feature, not an implemented or hardware-tested backend.
+
+### Radio audio routing requirements
+
+CAT operating mode and the physical RX/TX audio connections are separate
+configuration concerns. A dedicated DATA mode or data connector must not be
+a prerequisite for bridge audio: the K3 can use LINE IN/LINE OUT in voice
+modes, and other radios may use microphone/speaker jacks or have no DATA
+mode at all.
+
+Radio profiles should describe the available audio paths independently of
+mode support. Retain the requested mode where supported and make unsupported
+mode handling explicit; do not silently force DATA mode to enable audio.
+Account for microphone bias/DC isolation, speaker-level attenuation,
+impedance and gain requirements. Audio gain and radio RF-power settings
+remain distinct controls.
+
+The current K3 CAT PTT path does not require DATA A for voice modes. Its
+data-submode guard rejects FSK-D/PSK-D; an explicit TCI DIG_U/DIG_L mode
+selection still selects DATA A or reversed DATA A. Physical voice-mode
+routing and levels require separate configuration and bench verification.
 
 ### TODO: retry stock ESP32-S3-DevKitC-1
 

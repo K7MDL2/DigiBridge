@@ -34,11 +34,18 @@ for **all nine USB translation units**, not just the generated ones. Mixing
 private layouts is an ABI bug. Preserve ISR IRAM placement, ROM-safe helper
 calls, internal-DRAM state and deferred post-suspend reporting.
 
-Application settings remain in `main/Kconfig.projbuild`, which uses `rsource`
-to include this folder's `Kconfig` in a diagnostic submenu. Both files are
+Application production settings remain in `main/Kconfig.projbuild`, which uses
+`rsource` to include this folder's `Kconfig` under **DigiBridge -> Diagnostics**
+with three submenus (**CAT and audio bench diagnostics**, **Synthetic audio
+diagnostics**, and **USB and scheduling experiments**). Both files are
 explicit CMake regeneration dependencies. Symbol names, defaults, ranges and
 dependencies are unchanged; tests are not enabled just because this folder
 exists. Diagnostic switches remain default-off:
+
+* `DIGIBRIDGE_UAC_TX_VERBOSE_DUMP`: opt-in per-event/per-window UAC timing
+  output during TX suspend. Leave off for normal operation: the synchronous
+  dump can delay resumed RX audio. Compact summaries/errors and timing
+  collection are unchanged.
 
 * `DIGIBRIDGE_USB_HCD_TIMING`: selected OUT endpoint completion, dispatch and
   empty-pipeline rearm observations.
@@ -49,6 +56,13 @@ exists. Diagnostic switches remain default-off:
   and the explicit priority-20 overlay selects 20.
 
 The UAC timing aggregation remains part of existing TCI TX diagnostics.
+With bulk UAC timing output disabled, the operator reported clean TX-to-RX
+audio at priority 5. Two logged handoffs completed suspend in 90/70 ms,
+versus approximately 1.49 seconds before; following RX intervals had zero
+audio drops and queue maxima 80/21 ms, versus 803 ms previously.
+TX underruns and reported USB failures were zero. This is a short controlled
+comparison, not endurance qualification. Timing-summary `dropped` counts
+unretained diagnostic records, not lost audio.
 Detailed HCD retention is bounded to 64 rearms and 32 event windows. Elapsed
 stage times include preemption, not solely lock contention. ISR observations
 are not bus traces, hardware completion times, or codec/DAC timestamps. The

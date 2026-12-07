@@ -1,41 +1,63 @@
 menu "DigiBridge"
 
+choice DIGIBRIDGE_BOARD
+    prompt "Target board"
+    default DIGIBRIDGE_BOARD_ESP32_S3_DEVKITC_1
+    help
+        Select the ESP32-S3 board hardware configuration.
+
+config DIGIBRIDGE_BOARD_ESP32_S3_DEVKITC_1
+    bool "ESP32-S3-DevKitC-1"
+    help
+        Stock ESP32-S3-DevKitC-1 board. Native USB host runs directly on
+        GPIO19/GPIO20 without USB-OTG board mux or power-switch GPIOs;
+        console uses the USB-UART bridge (UART0).
+
+config DIGIBRIDGE_ESP32_S3_USB_OTG
+    bool "ESP32-S3-USB-OTG"
+    help
+        Switch the board's USB data lines to its host port (GPIO12/13/17/18)
+        and enable the current-limited host power supply from the USB_DEV
+        connector. This must not be used with a competing host-port power
+        source.
+
+endchoice
+
 config DIGIBRIDGE_TCI_RX
-    bool "Experimental K3 TCI server receive audio"
+    bool "Enable TCI server and receive audio"
     default n
     select DIGIBRIDGE_AUDIO_RX_TEST
     help
-        Stream DigiRig receive audio and read-only K3 VFO A status over
-        unauthenticated TCI on the local network. Separate options enable
-        tuning/mode control and experimental PTT/transmit audio.
+        Stream DigiRig receive audio and K3 VFO A status over TCI on the
+        local network. Separate options enable CAT frequency/mode control,
+        PTT, and transmit audio.
 
 config DIGIBRIDGE_TCI_CONTROL
-    bool "Enable K3 tuning and mode through TCI"
+    bool "Enable CAT frequency and mode control through TCI"
     depends on DIGIBRIDGE_TCI_RX
     default n
     help
-        Allow VFO A and mode writes. Poll actual radio status.
-        Use only on a trusted LAN and keep RF inhibited during validation.
+        Allow VFO A frequency and mode writes over CAT and poll live radio
+        status. Use only on a trusted LAN.
 
 config DIGIBRIDGE_TCI_PTT
-    bool "Enable experimental CAT PTT"
+    bool "Enable CAT PTT control"
     depends on DIGIBRIDGE_TCI_CONTROL
     default n
     help
-        RF-inhibited tests have verified PTT ON/OFF and software unkey.
-        TQ includes pseudo-transmit states; RF output is not validated.
-        Request RX on startup, reconnect, client loss or control failure.
+        Allow TCI clients to key and unkey the radio over CAT. Requests RX
+        on startup, reconnect, client loss, or control failure.
 
 config DIGIBRIDGE_TCI_TX_AUDIO
-    bool "Enable experimental TCI transmit audio"
+    bool "Enable TCI transmit audio"
     depends on DIGIBRIDGE_TCI_PTT
     depends on USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT
     depends on !DIGIBRIDGE_TCI_SYNTHETIC_TEST
     default n
     help
-        Convert 48 kHz float32 stereo TCI packets to DigiRig stereo PCM16.
-        Pace clients with USB-output-driven TCI chronos. Missing transmit
-        audio for 500 ms requests RX. Analog levels need hardware validation.
+        Convert 48 kHz float32 stereo TCI packets to DigiRig stereo PCM16
+        and pace clients with USB-output-driven TCI chronos. Missing transmit
+        audio for 500 ms requests RX.
 
 config DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
     bool "Pause network receive audio during TCI-audio TX"
@@ -44,16 +66,7 @@ config DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
     help
         Reduce TCP contention for a half-duplex radio. USB receive capture
         continues, but network RX audio pauses during TCI-source transmit
-        and resumes on unkey. Radio monitor audio is unavailable over TCI
-        while transmitting. CAT-only PTT does not pause network audio.
-
-config DIGIBRIDGE_ESP32_S3_USB_OTG
-    bool "Use ESP32-S3-USB-OTG board host port"
-    default n
-    help
-        Switch the board's USB data lines to its host port and enable the
-        current-limited host power supply from the USB_DEV connector.
-        This must not be used with a competing host-port power source.
+        and resumes on unkey. CAT-only PTT does not pause network audio.
 
 rsource "../diagnostics/Kconfig"
 

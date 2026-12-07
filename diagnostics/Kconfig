@@ -1,4 +1,6 @@
-menu "Diagnostics and scheduling experiments"
+menu "Diagnostics"
+
+menu "CAT and audio bench diagnostics"
 
 config DIGIBRIDGE_CAT_ISOLATION_TEST
     bool "Isolate K3 polling commands with RF inhibited"
@@ -9,6 +11,65 @@ config DIGIBRIDGE_CAT_ISOLATION_TEST
         Poll FA, MD, DT, TQ, then RX individually for ten seconds each,
         then return to FA only. No TX command or USB output is used.
         Observe the radio's TX indicator and phase markers on UART.
+
+config DIGIBRIDGE_K3_CAT_TEST
+    bool "Send one Elecraft K3 VFO A read query on connection"
+    default n
+    help
+        Configure the CP210x for 38400 8N1 and send FA; after each
+        connection. This is a radio-specific diagnostic, not a TCI server.
+
+config DIGIBRIDGE_AUDIO_RX_TEST
+    bool "Capture ten seconds of 48 kHz USB audio input"
+    default n
+    help
+        Capture and summarize the DigiRig's mono 16-bit input. No audio
+        output is started. The capture repeats after a USB reconnection.
+        Automatically selected when TCI server receive audio is enabled.
+
+config DIGIBRIDGE_AUDIO_TX_SILENCE_TEST
+    bool "Send silent 48 kHz USB audio during input capture"
+    depends on DIGIBRIDGE_AUDIO_RX_TEST
+    depends on !DIGIBRIDGE_TCI_RX
+    default n
+    help
+        Send ten seconds of silent stereo PCM to the DigiRig while the
+        input capture runs. Ensure radio transmission is safely inhibited.
+
+config DIGIBRIDGE_USB_CODEC_VOLUME_CHECK
+    bool "Read DigiRig codec volume and mute controls at startup"
+    depends on DIGIBRIDGE_TCI_TX_AUDIO
+    default n
+    help
+        Report hardware volume ranges, current dB values and mute state
+        for the RX and TX interfaces. No volume or mute settings are
+        written. Use an isolated diagnostic profile before implementing
+        persisted controls; this does not establish analog gain behavior.
+
+endmenu
+
+menu "Synthetic audio diagnostics"
+
+config DIGIBRIDGE_TCI_SYNTHETIC_TEST
+    bool "Send a synthetic receive tone instead of radio audio"
+    depends on DIGIBRIDGE_TCI_RX
+    default n
+    help
+        Send a 1 kHz diagnostic tone through the TCI receive path at 48 kHz.
+        No audio is sent to the radio. USB audio capture is disabled unless
+        the synthetic USB-load option is enabled.
+
+config DIGIBRIDGE_TCI_SYNTHETIC_USB_LOAD
+    bool "Keep USB audio capture running during synthetic test"
+    depends on DIGIBRIDGE_TCI_SYNTHETIC_TEST
+    default n
+    help
+        Capture and discard DigiRig audio while the synthetic tone streams,
+        to compare network behavior with and without USB audio workload.
+
+endmenu
+
+menu "USB and scheduling experiments"
 
 config DIGIBRIDGE_UAC_PRIORITY_TEST
     bool "Test USB audio event task priority instead of 5"
@@ -32,6 +93,16 @@ config DIGIBRIDGE_UAC_TEST_PRIORITY
         an isolated comparison above TCP/IP priority 18. Other task
         priorities, affinity, buffers and USB scheduling stay unchanged.
 
+config DIGIBRIDGE_UAC_TX_VERBOSE_DUMP
+    bool "Dump detailed USB audio TX timing after suspend"
+    depends on DIGIBRIDGE_TCI_TX_AUDIO
+    default n
+    help
+        Print retained per-event and per-window UAC timing records while
+        suspending TX. This synchronous dump can delay resumed RX audio.
+        Leave disabled for normal operation. Compact summaries and errors
+        remain enabled; timing collection and USB scheduling are unchanged.
+
 config DIGIBRIDGE_USB_HCD_TIMING
     bool "Trace USB OUT HCD rearm and callback dispatch"
     depends on DIGIBRIDGE_TCI_TX_AUDIO
@@ -54,54 +125,6 @@ config DIGIBRIDGE_USB_SUBMIT_TIMING
         suspend; retain existing priorities, affinity and USB policy.
         Elapsed stage times include task preemption, not just lock waits.
 
-config DIGIBRIDGE_TCI_SYNTHETIC_TEST
-    bool "Send a synthetic receive tone instead of radio audio"
-    depends on DIGIBRIDGE_TCI_RX
-    default n
-    help
-        Send a 1 kHz diagnostic tone through the TCI receive path at 48 kHz.
-        No audio is sent to the radio. USB audio capture is disabled unless
-        the synthetic USB-load option is enabled.
-
-config DIGIBRIDGE_TCI_SYNTHETIC_USB_LOAD
-    bool "Keep USB audio capture running during synthetic test"
-    depends on DIGIBRIDGE_TCI_SYNTHETIC_TEST
-    default n
-    help
-        Capture and discard DigiRig audio while the synthetic tone streams,
-        to compare network behavior with and without USB audio workload.
-
-config DIGIBRIDGE_USB_CODEC_VOLUME_CHECK
-    bool "Read DigiRig codec volume and mute controls at startup"
-    depends on DIGIBRIDGE_TCI_TX_AUDIO
-    default n
-    help
-        Report hardware volume ranges, current dB values and mute state
-        for the RX and TX interfaces. No volume or mute settings are
-        written. Use an isolated diagnostic profile before implementing
-        persisted controls; this does not establish analog gain behavior.
-
-config DIGIBRIDGE_K3_CAT_TEST
-    bool "Send one Elecraft K3 VFO A read query on connection"
-    default n
-    help
-        Configure the CP210x for 38400 8N1 and send FA; after each
-        connection. This is a radio-specific diagnostic, not a TCI server.
-
-config DIGIBRIDGE_AUDIO_RX_TEST
-    bool "Capture ten seconds of 48 kHz USB audio input"
-    default n
-    help
-        Capture and summarize the DigiRig's mono 16-bit input. No audio
-        output is started. The capture repeats after a USB reconnection.
-
-config DIGIBRIDGE_AUDIO_TX_SILENCE_TEST
-    bool "Send silent 48 kHz USB audio during input capture"
-    depends on DIGIBRIDGE_AUDIO_RX_TEST
-    depends on !DIGIBRIDGE_TCI_RX
-    default n
-    help
-        Send ten seconds of silent stereo PCM to the DigiRig while the
-        input capture runs. Ensure radio transmission is safely inhibited.
+endmenu
 
 endmenu
