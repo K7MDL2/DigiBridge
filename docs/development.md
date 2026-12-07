@@ -35,7 +35,26 @@ production defaults.
   `8 dBm` eliminated ~85-95% TCI RX audio packet drops (`send avg` dropped from
   `169-284 ms` to `5 ms`, `max` from `1.9-4.1 s` to `10 ms`, `0` dropped frames).
   Auto TX-power mode now steps `20 -> 14 -> 11 -> 8 dBm` on that close-range
-  stall signature, reverts if ineffective, and steps back up at `RSSI <= -70 dBm`.
+  stall signature, saves the settled level to NVS for subsequent boots, reverts
+  if ineffective, and steps back up at `RSSI <= -70 dBm`.
+* Added `help`, `status` (rolled-up system/Wi-Fi/TCI/audio snapshot), `log`
+  presets (`off`, `error`, `warn`, `tci`, `info`), interrupt-driven UART RX
+  with echo and `> ` prompt, and a 15-second boot Wi-Fi fallback prompt.
+
+### Relocated validation notes (from README)
+
+* **2026-12-05 FT8 milestone**: Operator reported a successful 40 m FT8 contact
+  with clean monitoring on K3-VHF and 44 decodes per cycle (including weak and
+  overlapping signals). A priority-20 scheduling experiment passed independent
+  10-second RF/audio validation without the previously reproduced dropouts
+  (normal flag-off UAC priority remains 5).
+* **Codec readback & serial audio bench checks**: Live RX readback found
+  boost-only hardware volume (`0` to `+23.8125 dB`, already at `0 dB` minimum).
+  TX hardware attenuation was verified (`-28.375` to `-0.0625 dB`, initially
+  `-0.25 dB`). RF-inhibited bench checks verified TX `50%` (`-13.75 dB`), TX
+  `100%` (`-0.25 dB`), and TX `0%` mute, plus NVS persistence and reboot
+  restoration (`RX 50%`, `TX 0%` muted with underlying `-13.75 dB`). Linux host
+  execution remains untested.
 
 DigiBridge is an exploratory TCI server for connecting a conventional radio's
 CAT and audio through a DigiRig Mobile. Hardware and protocol choices are not

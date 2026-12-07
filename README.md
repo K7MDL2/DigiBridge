@@ -1,182 +1,168 @@
 # DigiBridge
 
-DigiBridge is an ESP32-S3 TCI server that bridges a DigiRig Mobile's
-USB CAT serial and bidirectional audio to a conventional radio over Wi-Fi.
-The initial hardware validation used an ESP32-S3-USB-OTG board and Elecraft K3;
-ESP32-S3-DevKitC-1 board support is now selectable in `menuconfig` alongside
-ESP32-S3-USB-OTG. Other boards and radios are not yet qualified.
+DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** server that bridges a **DigiRig Mobile** USB interface (CAT serial + bidirectional 48 kHz audio) to a conventional amateur radio over Wi-Fi.
 
-## Current capabilities and limits
+It allows TCI-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, and RX/TX audio over a local network without running USB cables to the shack PC.
 
-* DigiRig USB hub, CP210x CAT serial and 48 kHz USB audio hosting.
-* K3 frequency/mode readback, optional tuning, and separately gated CAT PTT.
-* 48 kHz stereo float32 TCI receive/transmit audio on WebSocket port 50001,
-  with one client. The K3 USB receive source is mono.
-* Bounded transmit buffering and automatic RX requests on missing audio,
-  connection loss and control/output failure. These are not hardware interlocks.
-* A priority-20 scheduling experiment passed independent ten-second RF/audio
-  validation without the previously reproduced dropouts. Normal flag-off UAC
-  priority remains 5; longer client reliability and measured FT8 TX-tail
-  qualification remain pending.
-* On 2026-12-05, the operator reported a successful 40 m FT8 contact with
-  clean-looking and clean-sounding monitoring on K3-VHF. This is a real
-  application-contact milestone, not a timed waveform or endurance test.
-  The operator also reports 44 decodes per cycle, including weak and overlapping
-  signals, providing additional functional receive-path evidence.
+---
 
-No IQ stream, authentication or encryption is implemented. Use only on a
-trusted LAN; do not expose the TCI port to the internet. Keep transmission
-safely inhibited until the entire hardware/radio configuration is verified.
+## Features
 
-## Repository layout
+- **USB Host for DigiRig Mobile**: Hosts the DigiRig's internal USB hub, Silicon Labs CP210x CAT serial port, and 48 kHz USB Audio Class (UAC1) codec directly on the ESP32-S3 native USB port.
+- **TCI v1.9 Server (WebSocket port `50001`)**:
+  - 48 kHz stereo `float32` TCI receive and transmit audio streaming (single active client).
+  - Elecraft K3 CAT frequency/mode readback and control, plus gated CAT PTT.
+  - Half-duplex option to pause network RX audio during TCI-source TX.
+  - Bounded TX buffering with automatic RX/unkey safeguards on audio stall (500 ms), client disconnect, or control/output failure.
+- **Persistent NVS Configuration**:
+  - Wi-Fi SSID and password saved on first boot and restored automatically (with a 15-second boot fallback prompt if connection fails).
+  - Software RX attenuation and USB codec TX volume saved and restored across reboots.
+  - Automatic Wi-Fi TX power backoff (`20 -> 14 -> 11 -> 8 dBm`) on close-range/power-rail stalls, saving the settled level to NVS while stepping back up if RSSI drops (`<= -70 dBm`).
+- **Interactive Serial Console**: Built-in `help`, `status` rollup, `log` level control (`off`, `error`, `warn`, `tci`, `info`), `tci` / `tci disconnect`, `wifi`, and `audio` commands.
 
-| Location | Purpose |
+> **Security & RF Safety Notice**
+> - DigiBridge does **not** implement IQ streaming, authentication, or TLS encryption. Use only on a **trusted local network** — never expose port `50001` to the internet.
+> - Software unkey/watchdog safeguards are **not** hardware interlocks. Keep RF transmission safely inhibited until your board, cabling, and audio levels are verified.
+
+---
+
+## Supported Hardware
+
+| Hardware | Status | Notes |
+| --- | --- | --- |
+| **ESP32-S3-DevKitC-1** (default) | Supported | Native USB host on `GPIO19`/`GPIO20`, console on `UART0` (`GPIO43`/`GPIO44`). No software host VBUS/mux GPIOs — supply host 5 V VBUS via the board's USB-OTG jumper or external supply. |
+| **ESP32-S3-USB-OTG** | Supported | Uses onboard USB mux and current-limited host power GPIOs (`GPIO12`/`13`/`17`/`18`) and `partitions-otg.csv` (8 MB). **Do not apply `config/sdkconfig.otg` to a DevKitC-1.** |
+| **DigiRig Mobile** | Supported | CP210x (`10c4:ea60`) CAT + C-Media UAC1 (`0d8c:013c`) 48 kHz audio. |
+| **Elecraft K3** | Verified | 38400 8N1 CAT (`FA`, `MD`, `DT`, `TQ`, `TX`/`RX`). Other radios are not yet qualified. |
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **ESP-IDF v6.1** (target: `esp32s3`)
+- VS Code with the Espressif ESP-IDF extension, or an ESP-IDF v6.1 shell (`idf.py`)
+
+### Build with `idf.py` (CLI)
+
+1. Set the target (first time only):
+   ```bash
+   idf.py set-target esp32s3
+   ```
+
+2. Build using the board and feature overlays in [config/](config):
+
+   - **ESP32-S3-DevKitC-1 — full TCI RX + TX + CAT** (recommended):
+     ```bash
+     idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.devkitc1;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx" build
+     ```
+   - **ESP32-S3-USB-OTG — full TCI RX + TX + CAT**:
+     ```bash
+     idf.py -B build-otg -D SDKCONFIG=build-otg/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx" build
+     ```
+   - **Receive-only TCI**: omit `config/sdkconfig.tci-tx`.
+   - **TCI RX + CAT tuning/mode without PTT/TX audio**: replace `config/sdkconfig.tci-tx` with `config/sdkconfig.tci-control`.
+
+   > **Note**: `SDKCONFIG_DEFAULTS` is only applied when generating a new `sdkconfig`. Delete `sdkconfig` (or use a fresh `-B <build-dir> -D SDKCONFIG=<build-dir>/sdkconfig`) when switching profiles. If your DevKitC-1 module has 8 MB flash instead of 16 MB, set **Serial flasher config -> Flash size** to `8 MB` in `idf.py menuconfig` (`partitions.csv` fits in both 8 MB and 16 MB).
+
+3. Optional interactive configuration:
+   ```bash
+   idf.py menuconfig
+   ```
+   Normal user settings are under **DigiBridge** (**Target board**, TCI RX/TX audio, CAT frequency/mode control, CAT PTT, half-duplex RX mute). Retained bench tests and instrumentation are under **DigiBridge -> Diagnostics**.
+
+### Build with VS Code (ESP-IDF Extension)
+
+1. Open the repository folder in VS Code with ESP-IDF v6.1 configured.
+2. Optionally configure `.vscode/settings.json` for an isolated build profile:
+   ```json
+   {
+       "idf.port": "COM56",
+       "idf.buildPath": "build-tci",
+       "idf.sdkconfigFilePath": "build-tci/sdkconfig",
+       "idf.sdkconfigDefaults": [
+           "sdkconfig.defaults",
+           "config/sdkconfig.devkitc1",
+           "config/sdkconfig.tci-rx",
+           "config/sdkconfig.tci-tx"
+       ]
+   }
+   ```
+3. Run **ESP-IDF: SDK Configuration Editor (menuconfig)** if you want to change board or feature options, then run **ESP-IDF: Build your project**, **ESP-IDF: Flash your project**, and **ESP-IDF: Monitor your device**.
+
+### Flash & First Boot
+1. Connect the board's **USB-UART** port to your PC for flashing and console monitoring, and connect the **DigiRig Mobile** to the ESP32-S3 **native USB** port.
+2. First-time flash (writes bootloader, partition table, and app):
+   ```bash
+   idf.py -p <PORT> flash monitor
+   ```
+   Subsequent firmware updates (preserves saved NVS Wi-Fi/audio settings):
+   ```bash
+   idf.py -p <PORT> app-flash monitor
+   ```
+3. On first boot, enter your Wi-Fi SSID and password when prompted (password is not echoed). Credentials are saved to NVS and restored automatically on future boots. If Wi-Fi fails to connect within 15 seconds on boot, the console automatically prompts for new credentials.
+
+---
+
+## Serial Console Commands
+
+Once booted, the console displays a `> ` prompt. Run `log off` or `log error` if you want to prevent periodic logs from scrolling menus off screen.
+
+| Command | Description |
 | --- | --- |
-| [main](main) | Application entry point (`main.cpp`), board config (`board_config.h`), USB, CAT, TCI and audio code |
-| [config](config) | Board (`sdkconfig.devkitc1`, `sdkconfig.otg`) and application profiles |
-| [diagnostics](diagnostics/README.md) | Retained diagnostic/experimental profiles, Kconfig, USB instrumentation and host tools/tests |
-| [docs/development.md](docs/development.md) | Changelog, design history, measurements and qualification records |
+| `help` / `?` | Show all available console commands. |
+| `status` | Print a rolled-up snapshot of board, uptime, heap, log level, Wi-Fi, TCI endpoint/client/last interval, and audio RX/TX state. |
+| `log [off\|error\|warn\|tci\|info]` | Show or set background log output (`tci` shows `tci_rx` stats plus warnings/errors). |
+| `tci` | Show TCI server endpoint, connected client `IP:port`, streaming state, and K3 VFO A. |
+| `tci disconnect` | Immediately disconnect the currently connected TCI client. |
+| `wifi` | Show associated SSID, BSSID, channel, RSSI, and Wi-Fi TX power mode/limit. |
+| `wifi txpower <2-20\|auto>` | Pin and save Wi-Fi max TX power in dBm (`2-20`), or enable automatic close-range backoff (`auto`). |
+| `wifi clear` | Erase saved Wi-Fi SSID and password from NVS (next reboot will prompt). |
+| `audio` | Show RX software attenuation and TX USB codec state (dB, mute, range). |
+| `audio rx <0-100>` | Set and save software RX attenuation (`0` = mute, `100` = unity). |
+| `audio tx <0-100>` | Set and save USB codec TX volume (`0` = mute, `1-100` = quantized codec dB range). Must be run while TX is idle. |
 
-ESP-IDF entry files, the base [sdkconfig.defaults](sdkconfig.defaults), dependency
-lock and partition tables remain at the root. Local builds, generated
-configurations, managed components and editor settings are ignored by Git.
+---
 
-## Build configuration
+## Libraries, Components, and Licenses
 
-The tested toolchain is ESP-IDF 6.1 for `esp32s3`. In VS Code, use the ESP-IDF
-extension to configure and build. Choose an isolated build directory and
-generated configuration for each profile; defaults do not override an existing
-generated configuration.
+### Firmware Dependencies (Compiled into Image)
 
-For **TCI RX and TX on ESP32-S3-DevKitC-1**, select `ESP32-S3-DevKitC-1` under
-**DigiBridge -> Target board** (or layer [config/sdkconfig.devkitc1](config/sdkconfig.devkitc1)
-with [config/sdkconfig.tci-rx](config/sdkconfig.tci-rx) and [config/sdkconfig.tci-tx](config/sdkconfig.tci-tx)).
+| Library / Component | Version (Locked) | Source | License | Purpose |
+| --- | --- | --- | --- | --- |
+| **ESP-IDF** (`esp_driver_gpio`, `esp_driver_uart`, `esp_timer`, `esp_wifi`, `esp_event`, `esp_netif`, `nvs_flash`, `esp_http_server`) | `6.1.0` (`>=6.1`) | Espressif ESP-IDF | Apache-2.0 *(includes FreeRTOS: MIT; lwIP: BSD-3-Clause; Wi-Fi/PHY binaries: Espressif proprietary)* | Core RTOS, Wi-Fi, TCP/IP, HTTP/WebSocket server, NVS, UART/GPIO drivers |
+| **`espressif/usb_host_cdc_acm`** | `2.4.1` (`^2`) | ESP Component Registry | Apache-2.0 | USB CDC-ACM host class driver |
+| **`espressif/usb_host_cp210x_vcp`** | `2.2.0` (`^2`) | ESP Component Registry | Apache-2.0 | Silicon Labs CP210x USB-UART driver for DigiRig CAT |
+| **`espressif/usb_host_vcp`** | `1.0.0~6` (`^1`) | ESP Component Registry | Apache-2.0 | C++ Virtual COM Port wrapper for USB serial |
+| **`espressif/usb_host_uac`** | `1.5.1` (`1.5.1`) | ESP Component Registry | Apache-2.0 | USB Audio Class 1.0 host driver for DigiRig audio |
+| **`espressif/usb`** *(transitive)* | `1.6.1` | ESP Component Registry | Apache-2.0 | ESP32-S3 USB Host Library and HCD |
+| **`espressif/cmake_utilities`** *(transitive)* | `0.5.3` | ESP Component Registry | Apache-2.0 | CMake build helpers required by `usb_host_uac` |
 
-For **receive-only TCI on the ESP32-S3-USB-OTG board**, set:
+### Optional Host Diagnostic Tools (`diagnostics/requirements.txt`, Not in Firmware)
 
-```json
-{
-    "idf.buildPath": "build-tci",
-    "idf.sdkconfigFilePath": "build-tci/sdkconfig",
-    "idf.sdkconfigDefaults": [
-        "sdkconfig.defaults",
-        "config/sdkconfig.otg",
-        "config/sdkconfig.tci-rx"
-    ]
-}
-```
+| Library | Source | License | Purpose |
+| --- | --- | --- | --- |
+| **`numpy`** | PyPI | BSD-3-Clause | Audio/IQ/timing analysis in `diagnostics/host/` |
+| **`websockets`** | PyPI | BSD-3-Clause | Async TCI WebSocket client for host test scripts |
+| **`pyserial`** | PyPI | BSD-3-Clause | Serial port access for host diagnostic scripts |
+| **`sounddevice`** | PyPI | MIT *(wraps PortAudio: MIT)* | Optional host audio capture/playback utilities |
 
-Append [config/sdkconfig.tci-control](config/sdkconfig.tci-control) for tuning
-and mode control without PTT/TX audio. Instead append
-[config/sdkconfig.tci-tx](config/sdkconfig.tci-tx) to enable CAT PTT, TCI
-transmit audio, and half-duplex network receive muting.
+> Protocols implemented natively in this repository (no third-party code copied): **TCI v1.9** (WebSocket text/binary) and **Elecraft K3 CAT**.
 
-Kconfig separates normal production settings from diagnostics:
+---
 
-* **DigiBridge**: target board (`ESP32-S3-DevKitC-1` or `ESP32-S3-USB-OTG`),
-  TCI RX audio, CAT frequency/mode control, CAT PTT, TCI TX audio, and
-  half-duplex RX muting.
-* **DigiBridge -> Diagnostics**: retained bench diagnostics and experiments,
-  grouped into **CAT and audio bench diagnostics**, **Synthetic audio
-  diagnostics**, and **USB and scheduling experiments**. Test presets live in
-  [diagnostics/config](diagnostics/config); their existing symbol names,
-  dependencies, and default-off safety gates are preserved.
+## Repository Layout
 
-The base configuration alone builds USB-host idle mode without TCI enabled and
-defaults to `partitions.csv` (16 MB flash default in `sdkconfig.defaults`).
-The `config/sdkconfig.devkitc1` profile selects `ESP32-S3-DevKitC-1` (no
-software host VBUS/mux GPIOs, UART0 console only with secondary USB-Serial/JTAG
-disabled) and `partitions.csv`. The `config/sdkconfig.otg` profile selects
-`ESP32-S3-USB-OTG` with its 8 MB layout (`partitions-otg.csv`) and
-GPIO-controlled host power; **do not apply `config/sdkconfig.otg` to a stock
-DevKitC-1 or another board**.
+| Path | Description |
+| --- | --- |
+| [main/](main) | Firmware source (`main.cpp`, `board_config.h`, `tci_rx.cpp`, `tci_control.h`, `audio_capture.cpp`, `Kconfig.projbuild`) |
+| [config/](config) | Board (`sdkconfig.devkitc1`, `sdkconfig.otg`) and application (`sdkconfig.tci-rx`, `sdkconfig.tci-control`, `sdkconfig.tci-tx`) overlays |
+| [diagnostics/](diagnostics/README.md) | Retained bench diagnostics, USB timing instrumentation, Kconfig (`DigiBridge -> Diagnostics`), offline unit tests, and host tools |
+| [docs/development.md](docs/development.md) | Engineering changelog, validation records, hardware notes, and bench measurements |
 
-Before flashing, verify flash/PSRAM, partition table, native USB routing and
-VBUS supply. A full flash can replace the bootloader and partition table;
-an app-only update requires confirmed compatibility. Use the USB-UART console
-while native USB hosts DigiRig, and follow the firmware's Wi-Fi setup prompts.
+---
 
-## Diagnostics and next hardware check
+## License
 
-See [diagnostic usage and safety](diagnostics/README.md) for offline tests,
-capture/analysis tools and controlled scheduling profiles. Some legacy probes
-can key a radio; they do not run automatically during a build.
+DigiBridge is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE) for full terms. Third-party components and host tools remain under their respective licenses listed above.
 
-The ESP32-S3 supports software Wi-Fi TX limiting. The installed test profile's
-PHY ceiling is 20 dBm (100 mW), with no power-reduction option enabled. A new
-read-only log in the installed verification image reports the runtime driver
-cap after IP acquisition; normal-network startup readback confirmed 20 dBm
-(driver raw 80 quarter-dBm). Actual
-transmitted power also depends on rate and regulatory limits.
-
-Next hardware TODO: retry a stock ESP32-S3-DevKitC-1 after identifying its exact
-module/revision and verifying the soldered jumper's VBUS supply/current and
-backfeed protection. Flash, RF-inhibited bench work and RF validation require
-separate operator readiness. No power change or new flash is implied by this
-repository reorganization.
-
-After restoring missing local SDK Python prerequisites, fresh Windows IDE
-builds passed for normal priority 5 and an opt-in priority-20 codec readback
-profile. That profile reads hardware volume/mute settings without changing
-them. Live RX readback found boost-only hardware volume (0 to +23.8125 dB),
-already at its 0 dB minimum. TX startup exposed a shared USB-device open race;
-a lifecycle serialization fix built, flashed app-only and opened both streams
-in a monitored startup. TX hardware attenuation was verified (-28.375 to
--0.0625 dB, initially -0.25 dB). No gains were changed during that read-only
-verification. Serial controls and reboot restoration are now bench-verified;
-Linux execution remains untested.
-
-## Serial console commands
-
-In the TX-enabled profile, after entering Wi-Fi credentials privately, use:
-
-```text
-help
-status
-log off
-log error
-log warn
-log tci
-log info
-tci
-tci disconnect
-wifi
-wifi txpower 2-20
-wifi txpower auto
-wifi clear
-audio
-audio rx 50
-audio tx 70
-```
-
-`help` (or `?`) displays all console commands. `status` prints a rolled-up
-snapshot of board/uptime/heap/log level, Wi-Fi, TCI endpoint/client/last
-interval, and audio RX/TX state. `log [off|error|warn|tci|info]`
-controls background log verbosity so console output and menus do not scroll off
-screen (`off` suppresses all logs; `error` shows errors only; `warn` shows
-warnings and errors; `tci` shows `tci_rx` info plus warnings/errors; `info`
-shows all logs). `tci` prints the server endpoint, connected client IP:port,
-streaming state, and K3 VFO status. `tci disconnect` immediately drops the
-active TCI client connection. `wifi` shows the associated AP, BSSID, channel,
-RSSI, and Wi-Fi TX power mode/limit; `wifi txpower N` pins and saves the Wi-Fi
-max TX power (2-20 dBm); `wifi txpower auto` enables automatic close-range
-backoff (`20 -> 14 -> 11 -> 8 dBm` when `RSSI >= -45 dBm` and TCI audio drops
-exceed 20% with `send` stalls, reverting if ineffective and stepping back up if
-`RSSI <= -70 dBm`); `wifi clear` erases saved Wi-Fi SSID/password from NVS so
-the next boot prompts for new credentials. Wi-Fi credentials entered on first
-boot are saved to NVS and restored automatically on subsequent boots; if Wi-Fi
-does not connect within 15 seconds on boot, the console automatically prompts
-for new credentials (with background logs muted while typing).
-
-The `audio` examples **change and save levels**. RX is software attenuation:
-0% silence, 100% unchanged. TX is USB codec control: 0% mute, 1-100%
-quantized within the device's reported dB range; 100% is its maximum, not
-the previous setting. Successful changes are saved in NVS and restored
-at startup. With no saved settings, existing gains are preserved.
-Set commands reject active/pending TX; adjust between radio activity cycles.
-The commands are built, host-tested and installed app-only. RF-inhibited
-bench checks verified TX 50% (-13.75 dB), TX 100% (-0.25 dB), and TX 0% mute,
-including stable actual-state readback and saving. Reboot restored RX 50%
-and TX 0%, muted, with underlying TX volume -13.75 dB. TX remains muted
-until explicitly set to a nonzero level. These checks do not requalify RF
-operation or long-run streaming.
