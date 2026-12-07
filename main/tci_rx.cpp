@@ -35,7 +35,8 @@
 #include "nvs_flash.h"
 
 static const char *TAG = "tci_rx";
-static constexpr uint16_t tci_server_port = 50001;
+static constexpr uint16_t kDefaultTciServerPort = 50001;
+static std::atomic<uint16_t> tci_server_port{kDefaultTciServerPort};
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
 static constexpr uint16_t receive_timeout_seconds = 5;
 #endif
@@ -148,6 +149,14 @@ static constexpr const char *kWifiNvsSsidKey = "ssid";
 static constexpr const char *kWifiNvsPassKey = "pass";
 static constexpr const char *kWifiNvsTxPowerKey = "tx_qdbm";
 static constexpr const char *kWifiNvsAutoTxPowerKey = "auto_qdbm";
+static constexpr const char *kWifiNvsTciPortKey = "tci_port";
+static constexpr const char *kWifiNvsIpStaticKey = "ip_static";
+static constexpr const char *kWifiNvsIpAddrKey = "ip_addr";
+static constexpr const char *kWifiNvsIpMaskKey = "ip_mask";
+static constexpr const char *kWifiNvsIpGwKey = "ip_gw";
+static constexpr const char *kWifiNvsBssidKey = "bssid";
+static std::atomic<bool> wifi_static_ip_enabled{false};
+static std::atomic<bool> wifi_bssid_pinned{false};
 
 static bool load_nvs_qdbm(const char *key, int8_t &qdbm)
 {
@@ -228,7 +237,7 @@ static void maybe_adjust_wifi_tx_power(uint32_t captured, uint32_t dropped,
 
     const bool strong_rssi = (rssi >= -65);
     const bool severe_loss = (dropped * 5 >= captured);  // >= 20% dropped
-    const bool send_stalled = (avg_send_ms >= 50 || max_send_ms >= 500);
+    const bool send_stalled = (avg_send_ms >= 50);
 
     if (!gave_up && strong_rssi && severe_loss && send_stalled) {
         int8_t next_qdbm = 0;
@@ -1219,7 +1228,7 @@ static esp_err_t on_message(httpd_req_t *req)
 static esp_err_t start_server()
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = tci_server_port;
+    config.server_port = tci_server_port.load();
     config.close_fn = close_client;
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
     config.recv_wait_timeout = receive_timeout_seconds;
@@ -1323,7 +1332,7 @@ static void print_tci_status()
     char peer[sizeof(client_peer)];
     get_client_peer(peer, sizeof(peer));
     std::printf("TCI server: %s; port: %u; client: %s (%s); RX streaming: %s.\n",
-                server.load() ? "running" : "stopped", tci_server_port,
+                server.load() ? "running" : "stopped", tci_server_port.load(),
                 fd >= 0 ? peer : "none",
                 fd >= 0 ? "occupied" : "available",
                 streaming.load() ? "enabled" : "disabled");
@@ -1348,7 +1357,7 @@ static void print_tci_status()
         std::printf("TCI endpoint unavailable: Wi-Fi has no active IPv4 address.\n");
         return;
     }
-    std::printf("TCI endpoint: ws://" IPSTR ":%u/\n", IP2STR(&info.ip), tci_server_port);
+    std::printf("TCI endpoint: ws://" IPSTR ":%u/\n", IP2STR(&info.ip), tci_server_port.load());
 }
 
 static void disconnect_tci_client()
@@ -1449,17 +1458,373 @@ static esp_err_t clear_wifi_tx_power_qdbm()
     return clear_nvs_key(kWifiNvsTxPowerKey);
 }
 
+static bool load_tci_port(uint16_t &port)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(kWifiNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return false;
+    }
+    uint16_t stored = 0;
+    const esp_err_t err = nvs_get_u16(handle, kWifiNvsTciPortKey, &stored);
+    nvs_close(handle);
+    if (err != ESP_OK || stored == 0) {
+        return false;
+    }
+    port = stored;
+    return true;
+}
+
+static esp_err_t save_tci_port(uint16_t port)
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kWifiNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u16(handle, kWifiNvsTciPortKey, port);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static bool load_static_ip_config(esp_netif_ip_info_t &info)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(kWifiNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return false;
+    }
+    uint8_t enabled = 0;
+    uint32_t ip = 0;
+    uint32_t mask = 0;
+    uint32_t gw = 0;
+    const bool ok = (nvs_get_u8(handle, kWifiNvsIpStaticKey, &enabled) == ESP_OK && enabled == 1 &&
+                     nvs_get_u32(handle, kWifiNvsIpAddrKey, &ip) == ESP_OK && ip != 0 &&
+                     nvs_get_u32(handle, kWifiNvsIpMaskKey, &mask) == ESP_OK && mask != 0 &&
+                     nvs_get_u32(handle, kWifiNvsIpGwKey, &gw) == ESP_OK);
+    nvs_close(handle);
+    if (!ok) {
+        return false;
+    }
+    info.ip.addr = ip;
+    info.netmask.addr = mask;
+    info.gw.addr = gw;
+    return true;
+}
+
+static esp_err_t save_static_ip_config(const esp_netif_ip_info_t &info)
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kWifiNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(handle, kWifiNvsIpStaticKey, 1);
+    if (err == ESP_OK) err = nvs_set_u32(handle, kWifiNvsIpAddrKey, info.ip.addr);
+    if (err == ESP_OK) err = nvs_set_u32(handle, kWifiNvsIpMaskKey, info.netmask.addr);
+    if (err == ESP_OK) err = nvs_set_u32(handle, kWifiNvsIpGwKey, info.gw.addr);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}
+
+static esp_err_t clear_static_ip_config()
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kWifiNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(handle, kWifiNvsIpStaticKey, 0);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static esp_err_t apply_ip_config(esp_netif_t *netif, bool is_static,
+                                 const esp_netif_ip_info_t *info)
+{
+    if (!netif) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (is_static) {
+        esp_err_t err = esp_netif_dhcpc_stop(netif);
+        if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+            return err;
+        }
+        err = esp_netif_set_ip_info(netif, info);
+        if (err == ESP_OK) {
+            wifi_static_ip_enabled.store(true);
+        }
+        return err;
+    }
+    esp_err_t err = esp_netif_dhcpc_start(netif);
+    if (err == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+        err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        wifi_static_ip_enabled.store(false);
+    }
+    return err;
+}
+
+static void set_tci_port_cmd(const char *arg)
+{
+    while (*arg == ' ') {
+        ++arg;
+    }
+    uint16_t new_port = kDefaultTciServerPort;
+    bool reset_default = false;
+    if (std::strcmp(arg, "default") == 0) {
+        reset_default = true;
+    } else {
+        char *end = nullptr;
+        const long parsed = std::strtol(arg, &end, 10);
+        if (end == arg || *end != '\0' || parsed < 1 || parsed > 65535) {
+            std::printf("Invalid port; use 'tci port <1-65535|default>'.\n");
+            return;
+        }
+        new_port = static_cast<uint16_t>(parsed);
+    }
+    const esp_err_t save_err = reset_default ? clear_nvs_key(kWifiNvsTciPortKey)
+                                             : save_tci_port(new_port);
+    if (save_err != ESP_OK) {
+        std::printf("Could not save TCI port to NVS: %s\n", esp_err_to_name(save_err));
+        return;
+    }
+    if (new_port == tci_server_port.load()) {
+        std::printf("TCI port already %u (saved).\n", new_port);
+        return;
+    }
+    tci_stop_tx();
+    streaming.store(false);
+    generation.fetch_add(1);
+    const int fd = client_fd.exchange(-1);
+    set_client_peer("none");
+    if (fd >= 0) {
+        (void)shutdown(fd, SHUT_RDWR);
+    }
+    httpd_handle_t old_handle = server.exchange(nullptr);
+    if (old_handle) {
+        httpd_stop(old_handle);
+    }
+    tci_server_port.store(new_port);
+    const esp_err_t start_err = start_server();
+    if (start_err != ESP_OK) {
+        std::printf("TCI port %u saved, but server restart failed: %s (reboot to apply).\n",
+                    new_port, esp_err_to_name(start_err));
+        return;
+    }
+    std::printf("TCI port set to %u, saved to NVS, and server restarted.\n", new_port);
+}
+
+static bool parse_ipv4(const char *text, esp_ip4_addr_t &out)
+{
+    in_addr addr = {};
+    if (inet_pton(AF_INET, text, &addr) != 1) {
+        return false;
+    }
+    out.addr = addr.s_addr;
+    return true;
+}
+
+static void set_wifi_ip_cmd(const char *arg)
+{
+    while (*arg == ' ') {
+        ++arg;
+    }
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!netif) {
+        std::printf("Wi-Fi station interface not available.\n");
+        return;
+    }
+    if (std::strcmp(arg, "dhcp") == 0) {
+        const esp_err_t clear_err = clear_static_ip_config();
+        if (clear_err != ESP_OK) {
+            std::printf("Could not save DHCP mode to NVS: %s\n", esp_err_to_name(clear_err));
+            return;
+        }
+        const esp_err_t err = apply_ip_config(netif, false, nullptr);
+        if (err != ESP_OK) {
+            std::printf("DHCP mode saved, but failed to apply live: %s (reboot to apply).\n",
+                        esp_err_to_name(err));
+            return;
+        }
+        std::printf("Wi-Fi IP set to DHCP and saved to NVS.\n");
+        return;
+    }
+    char ip_str[20] = {};
+    char mask_str[20] = {};
+    char gw_str[20] = {};
+    const int count = std::sscanf(arg, "%19s %19s %19s", ip_str, mask_str, gw_str);
+    if (count < 1) {
+        std::printf("Usage: wifi ip <ip> [netmask] [gateway] | wifi ip dhcp\n");
+        return;
+    }
+    esp_netif_ip_info_t info = {};
+    if (!parse_ipv4(ip_str, info.ip) || info.ip.addr == 0) {
+        std::printf("Invalid IPv4 address '%s'.\n", ip_str);
+        return;
+    }
+    esp_netif_ip_info_t current = {};
+    const bool have_current = (esp_netif_get_ip_info(netif, &current) == ESP_OK &&
+                               current.netmask.addr != 0);
+    if (count >= 2) {
+        if (!parse_ipv4(mask_str, info.netmask) || info.netmask.addr == 0) {
+            std::printf("Invalid netmask '%s'.\n", mask_str);
+            return;
+        }
+    } else if (have_current) {
+        info.netmask = current.netmask;
+    } else {
+        parse_ipv4("255.255.255.0", info.netmask);
+    }
+    if (count >= 3) {
+        if (!parse_ipv4(gw_str, info.gw)) {
+            std::printf("Invalid gateway '%s'.\n", gw_str);
+            return;
+        }
+    } else if (have_current && current.gw.addr != 0) {
+        info.gw = current.gw;
+    } else {
+        info.gw.addr = (info.ip.addr & info.netmask.addr) | htonl(1);
+    }
+
+    const esp_err_t save_err = save_static_ip_config(info);
+    if (save_err != ESP_OK) {
+        std::printf("Could not save static IP to NVS: %s\n", esp_err_to_name(save_err));
+        return;
+    }
+    const esp_err_t err = apply_ip_config(netif, true, &info);
+    if (err != ESP_OK) {
+        std::printf("Static IP saved to NVS, but failed to apply live: %s (reboot to apply).\n",
+                    esp_err_to_name(err));
+        return;
+    }
+    std::printf("Static IP set and saved: " IPSTR " mask " IPSTR " gw " IPSTR ".\n",
+                IP2STR(&info.ip), IP2STR(&info.netmask), IP2STR(&info.gw));
+}
+
+static bool load_wifi_bssid(uint8_t bssid[6])
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(kWifiNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return false;
+    }
+    size_t len = 6;
+    const esp_err_t err = nvs_get_blob(handle, kWifiNvsBssidKey, bssid, &len);
+    nvs_close(handle);
+    return (err == ESP_OK && len == 6);
+}
+
+static esp_err_t save_wifi_bssid(const uint8_t bssid[6])
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kWifiNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_blob(handle, kWifiNvsBssidKey, bssid, 6);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static bool parse_mac(const char *text, uint8_t out[6])
+{
+    unsigned int b[6] = {};
+    int consumed = 0;
+    if (std::sscanf(text, "%2x:%2x:%2x:%2x:%2x:%2x%n",
+                    &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &consumed) != 6 ||
+        text[consumed] != '\0') {
+        return false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        out[i] = static_cast<uint8_t>(b[i]);
+    }
+    return true;
+}
+
+static void set_wifi_bssid_cmd(const char *arg)
+{
+    while (*arg == ' ') {
+        ++arg;
+    }
+    wifi_config_t cfg = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) {
+        std::printf("Cannot read current Wi-Fi config.\n");
+        return;
+    }
+    if (std::strcmp(arg, "auto") == 0) {
+        (void)clear_nvs_key(kWifiNvsBssidKey);
+        cfg.sta.bssid_set = false;
+        std::memset(cfg.sta.bssid, 0, sizeof(cfg.sta.bssid));
+        wifi_bssid_pinned.store(false);
+        const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        std::memset(&cfg, 0, sizeof(cfg));
+        if (err != ESP_OK) {
+            std::printf("Cleared BSSID in NVS, but live update failed: %s\n", esp_err_to_name(err));
+            return;
+        }
+        std::printf("Wi-Fi BSSID set to auto (saved); reconnecting...\n");
+        esp_wifi_disconnect();
+        esp_wifi_connect();
+        return;
+    }
+    uint8_t bssid[6] = {};
+    if (!parse_mac(arg, bssid)) {
+        std::memset(&cfg, 0, sizeof(cfg));
+        std::printf("Invalid BSSID '%s'; use 'wifi bssid aa:bb:cc:dd:ee:ff' or 'wifi bssid auto'.\n", arg);
+        return;
+    }
+    const esp_err_t save_err = save_wifi_bssid(bssid);
+    if (save_err != ESP_OK) {
+        std::memset(&cfg, 0, sizeof(cfg));
+        std::printf("Could not save BSSID to NVS: %s\n", esp_err_to_name(save_err));
+        return;
+    }
+    cfg.sta.bssid_set = true;
+    std::memcpy(cfg.sta.bssid, bssid, 6);
+    wifi_bssid_pinned.store(true);
+    const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    std::memset(&cfg, 0, sizeof(cfg));
+    if (err != ESP_OK) {
+        std::printf("BSSID saved to NVS, but live update failed: %s (reboot to apply).\n", esp_err_to_name(err));
+        return;
+    }
+    std::printf("Wi-Fi BSSID pinned to %02x:%02x:%02x:%02x:%02x:%02x (saved); reconnecting...\n",
+                bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+    esp_wifi_disconnect();
+    esp_wifi_connect();
+}
+
 static void print_wifi_status()
 {
     wifi_ap_record_t ap = {};
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        std::printf("Wi-Fi SSID: %s; BSSID: %02x:%02x:%02x:%02x:%02x:%02x; ch: %u; RSSI: %d dBm.\n",
+        std::printf("Wi-Fi SSID: %s; BSSID: %02x:%02x:%02x:%02x:%02x:%02x (%s); ch: %u; RSSI: %d dBm.\n",
                     reinterpret_cast<const char *>(ap.ssid),
                     ap.bssid[0], ap.bssid[1], ap.bssid[2],
                     ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                    wifi_bssid_pinned.load() ? "pinned" : "auto",
                     ap.primary, ap.rssi);
     } else {
-        std::printf("Wi-Fi: not associated.\n");
+        std::printf("Wi-Fi: not associated (%s).\n",
+                    wifi_bssid_pinned.load() ? "BSSID pinned" : "BSSID auto");
+    }
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t info = {};
+    if (netif && esp_netif_get_ip_info(netif, &info) == ESP_OK && info.ip.addr != 0) {
+        std::printf("IP (%s): " IPSTR " mask " IPSTR " gw " IPSTR ".\n",
+                    wifi_static_ip_enabled.load() ? "static" : "DHCP",
+                    IP2STR(&info.ip), IP2STR(&info.netmask), IP2STR(&info.gw));
+    } else {
+        std::printf("IP (%s): none.\n", wifi_static_ip_enabled.load() ? "static" : "DHCP");
     }
     int8_t qdbm = 0;
     if (esp_wifi_get_max_tx_power(&qdbm) == ESP_OK) {
@@ -1589,8 +1954,11 @@ static void print_console_help()
         "                              off=none, error=errors, warn=warnings+errors,\n"
         "                              tci=TCI stats + warnings, info=all\n"
         "  tci                         Show TCI endpoint, client IP, streaming, VFO A\n"
+        "  tci port <1-65535|default>  Set/save TCI server port and restart server\n"
         "  tci disconnect              Disconnect the active TCI client immediately\n"
-        "  wifi                        Show AP SSID, BSSID, channel, RSSI, TX power\n"
+        "  wifi                        Show AP SSID, BSSID, channel, RSSI, IP, TX power\n"
+        "  wifi ip <ip> [mask] [gw]    Set/save static IPv4 (or 'wifi ip dhcp')\n"
+        "  wifi bssid <mac|auto>       Pin/save AP BSSID (aa:bb:cc:dd:ee:ff) or auto\n"
         "  wifi txpower <2-20|auto>    Pin/save TX power (dBm) or enable auto backoff\n"
         "  wifi clear                  Erase saved Wi-Fi SSID/password from NVS\n"
         "  audio                       Show RX software level and TX USB codec state\n"
@@ -1636,7 +2004,7 @@ static void audio_console()
         return;
     }
     for (;;) {
-        char line[48];
+        char line[96];
         AudioLevelRequest request = {};
         request.done = done;
         std::printf("> ");
@@ -1676,12 +2044,24 @@ static void audio_console()
             print_tci_status();
             continue;
         }
+        if (std::strncmp(command, "tci port ", 9) == 0) {
+            set_tci_port_cmd(command + 9);
+            continue;
+        }
         if (std::strcmp(command, "tci disconnect") == 0) {
             disconnect_tci_client();
             continue;
         }
         if (std::strcmp(command, "wifi") == 0) {
             print_wifi_status();
+            continue;
+        }
+        if (std::strncmp(command, "wifi ip ", 8) == 0) {
+            set_wifi_ip_cmd(command + 8);
+            continue;
+        }
+        if (std::strncmp(command, "wifi bssid ", 11) == 0) {
+            set_wifi_bssid_cmd(command + 11);
             continue;
         }
         if (std::strncmp(command, "wifi txpower ", 13) == 0) {
@@ -1761,7 +2141,7 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         }
         const auto *event = static_cast<ip_event_got_ip_t *>(data);
         ESP_LOGI(TAG, "TCI endpoint ws://" IPSTR ":%u/",
-                 IP2STR(&event->ip_info.ip), tci_server_port);
+                 IP2STR(&event->ip_info.ip), tci_server_port.load());
         int8_t tx_power = 0;
         const esp_err_t power_err = esp_wifi_get_max_tx_power(&tx_power);
         if (power_err == ESP_OK) {
@@ -1853,12 +2233,29 @@ static void network_task(void *)
         prompt_wifi_credentials(ssid, sizeof(ssid), password, sizeof(password), false);
     }
 
+    uint16_t saved_port = kDefaultTciServerPort;
+    if (load_tci_port(saved_port)) {
+        tci_server_port.store(saved_port);
+        ESP_LOGI(TAG, "Restored TCI port %u from NVS", saved_port);
+    }
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    if (!esp_netif_create_default_wifi_sta()) {
+    esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
+    if (!sta_netif) {
         ESP_LOGE(TAG, "Cannot create Wi-Fi station interface");
         vTaskDelete(nullptr);
         return;
+    }
+    esp_netif_ip_info_t static_info = {};
+    if (load_static_ip_config(static_info)) {
+        const esp_err_t ip_err = apply_ip_config(sta_netif, true, &static_info);
+        if (ip_err == ESP_OK) {
+            ESP_LOGI(TAG, "Restored static IP " IPSTR " mask " IPSTR " gw " IPSTR " from NVS",
+                     IP2STR(&static_info.ip), IP2STR(&static_info.netmask), IP2STR(&static_info.gw));
+        } else {
+            ESP_LOGW(TAG, "Could not apply saved static IP: %s", esp_err_to_name(ip_err));
+        }
     }
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
@@ -1869,6 +2266,15 @@ static void network_task(void *)
     std::memcpy(config.sta.ssid, ssid, std::strlen(ssid));
     std::memcpy(config.sta.password, password, std::strlen(password));
     config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    uint8_t saved_bssid[6] = {};
+    if (load_wifi_bssid(saved_bssid)) {
+        config.sta.bssid_set = true;
+        std::memcpy(config.sta.bssid, saved_bssid, 6);
+        wifi_bssid_pinned.store(true);
+        ESP_LOGI(TAG, "Pinning Wi-Fi to BSSID %02x:%02x:%02x:%02x:%02x:%02x from NVS",
+                 saved_bssid[0], saved_bssid[1], saved_bssid[2],
+                 saved_bssid[3], saved_bssid[4], saved_bssid[5]);
+    }
     std::memset(password, 0, sizeof(password));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));

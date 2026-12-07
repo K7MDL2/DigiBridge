@@ -39,7 +39,7 @@ production defaults.
   if ineffective, and steps back up at `RSSI <= -70 dBm`.
 * Added `help`, `status` (rolled-up system/Wi-Fi/TCI/audio snapshot), `log`
   presets (`off`, `error`, `warn`, `tci`, `info`), interrupt-driven UART RX
-  with echo and `> ` prompt, and a 15-second boot Wi-Fi fallback prompt.
+  with echo and `>` prompt, and a 15-second boot Wi-Fi fallback prompt.
 
 ### Relocated validation notes (from README)
 
@@ -120,7 +120,7 @@ control overlay.
 Append `config/sdkconfig.tci-control` in a fresh configuration to enable VFO A tuning
 and mode selection only:
 
-```
+```bash
 idf.py -B build-tci-control -D SDKCONFIG=build-tci-control/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg;config/sdkconfig.tci-rx;config/sdkconfig.tci-control" build
 ```
 
@@ -130,7 +130,7 @@ Keep the existing app-only flashing procedure and factory partition.
 For explicit RF-inhibited TX testing, use `config/sdkconfig.tci-tx` instead of the
 control overlay in a fresh configuration:
 
-```
+```bash
 idf.py -B build-tci-tx -D SDKCONFIG=build-tci-tx/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx" build
 ```
 
@@ -1184,10 +1184,10 @@ submission-error, starvation and short-pop counters zero. Bridge queue
 underruns/waits were also zero; final accepted network audio was 1,946,880 bytes.
 Timing maxima were:
 
-- Completion gap: 11,906 us; 353 gaps above 4,000 us.
-- Submission gap: 11,815 us; 426 gaps above 4,000 us.
-- Callback-to-resubmit delay: 7,296 us; 118 delays above 1,000 us.
-- Submission API duration: 5,477 us; 55 calls above 1,000 us.
+* Completion gap: 11,906 us; 353 gaps above 4,000 us.
+* Submission gap: 11,815 us; 426 gaps above 4,000 us.
+* Callback-to-resubmit delay: 7,296 us; 118 delays above 1,000 us.
+* Submission API duration: 5,477 us; 55 calls above 1,000 us.
 
 The first/last completion span was 10.222494 seconds for 3,355 intervals,
 versus 10.065 seconds at the nominal three-ms transfer cadence. This is
@@ -1451,7 +1451,7 @@ HCD safety margin unchanged.
 The post-suspend accepted-audio summary now includes `uac_priority` so the
 selected setting can be confirmed from the actual run.
 
-```
+```bash
 idf.py -B build-tci-uac-priority -D SDKCONFIG=build-tci-uac-priority/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx;diagnostics/config/sdkconfig.uac-priority-test" build
 ```
 
@@ -1549,20 +1549,20 @@ before dispatching its transfer callback. This measures **ISR completion
 observation to host dispatch**, not hardware completion/interrupt-entry
 latency or the exact subsequent UAC callback-entry instant.
 
-- Retain all actual empty-filled-buffer rearm invocations until a **64-record
+* Retain all actual empty-filled-buffer rearm invocations until a **64-record
   cap**, including the initial startup rearm. Each contains its resume-relative
   timestamp, last ISR-done/dispatch observations, completed/pending/done counts,
   current frame, computed schedule index and executing CPU core. `-1` means
   no previous observation; the initial rearm is not itself a dropout.
-- Count ISR-done gaps strictly above URB duration plus one frame (4,000 us
+* Count ISR-done gaps strictly above URB duration plus one frame (4,000 us
   here), and dispatch delays strictly above one frame (1,000 us).
   Retain counts and worst event of each kind in **32 half-second windows**,
   with exact timestamps, same-URB sequence and core. Kind 0 is ISR-done gap;
   kind 1 is dispatch delay.
-- Report dropped rearms, events beyond the 16-second window range and stale
+* Report dropped rearms, events beyond the 16-second window range and stale
   previous-epoch dispatches explicitly. A truncated/abandoned capture is not
   a complete event trace and must not be treated as a successful correlation.
-- Use the existing HCD critical section for recording, without logging or
+* Use the existing HCD critical section for recording, without logging or
   allocation in the active ISR path. Freeze writers before deferred reporting;
   reserve ownership until printing finishes. Disconnect/interface release
   abandons the affected capture with a warning, without leaving ownership
@@ -1711,7 +1711,7 @@ ISR observations still are not hardware completion/interrupt-entry times.
 
 Use an isolated configuration:
 
-```
+```bash
 idf.py -B build-tci-submit-timing -D SDKCONFIG=build-tci-submit-timing/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx;diagnostics/config/sdkconfig.uac-priority-test;diagnostics/config/sdkconfig.hcd-timing;diagnostics/config/sdkconfig.submit-timing" build
 ```
 
@@ -1814,7 +1814,7 @@ report prints the actual selected value.
 
 Build a fresh isolated profile, retaining the same submission-stage tracing:
 
-```
+```bash
 idf.py -B build-tci-submit-priority20 -D SDKCONFIG=build-tci-submit-priority20/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx;diagnostics/config/sdkconfig.uac-priority-test;diagnostics/config/sdkconfig.hcd-timing;diagnostics/config/sdkconfig.submit-timing;diagnostics/config/sdkconfig.uac-priority20-test" build
 ```
 
@@ -1958,14 +1958,14 @@ This prototype does not yet report power/SWR telemetry or implement IQ.
 
 Focused host-side protocol/conversion tests can be built without ESP-IDF:
 
-```
+```powershell
 g++ -std=c++17 -Wall -Wextra -Werror -I main diagnostics\tests\tci_control_test.cpp -o tci-control-test.exe
 .\tci-control-test.exe
 ```
 
 Build for the tested board in a fresh configuration:
 
-```
+```bash
 idf.py -B build-tci -D SDKCONFIG=build-tci/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg;config/sdkconfig.tci-rx" build
 ```
 
@@ -2409,8 +2409,8 @@ runtime change was made for this report.
 Focus radio-specific CI-V backends on radios without suitable native
 network control/audio:
 
-- IC-7300, original model only.
-- IC-9100 and IC-7100.
+* IC-7300, original model only.
+* IC-9100 and IC-7100.
 
 Exclude IC-705 (native Wi-Fi remote operation), IC-9700 and IC-7300 Mk2
 (native LAN remote operation). These radios already have network control/
@@ -2522,8 +2522,8 @@ Espressif's board documentation; do not connect competing host power sources.
 On the ESP32-S3-USB-OTG with a DigiRig connected directly, USB_DEV supplying
 host power, and the radio off, the diagnostic found:
 
-- CP210x `10c4:ea60`; the interface opened without sending CAT.
-- Audio device `0d8c:013c`; its UAC1 descriptors advertise 44.1 and 48 kHz,
+* CP210x `10c4:ea60`; the interface opened without sending CAT.
+* Audio device `0d8c:013c`; its UAC1 descriptors advertise 44.1 and 48 kHz,
   16-bit samples, with one two-channel and one one-channel stream.
 
 The host logged an endpoint-zero STALL before the devices enumerated; its cause
@@ -2548,7 +2548,7 @@ duplex-test overlay selects periodic-OUT bias.
 
 With an ESP-IDF 6.1 environment:
 
-```
+```bash
 idf.py set-target esp32s3
 idf.py build
 idf.py -p COM39 monitor
@@ -2556,13 +2556,13 @@ idf.py -p COM39 monitor
 
 For the ESP32-S3-USB-OTG board, use a separate build/configuration:
 
-```
+```bash
 idf.py -B build-otg -D SDKCONFIG=build-otg/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg" build
 ```
 
 For the optional K3 CAT test, use a separate build:
 
-```
+```bash
 idf.py -B build-k3 -D SDKCONFIG=build-k3/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg;diagnostics/config/sdkconfig.k3-test" build
 ```
 

@@ -4,7 +4,7 @@ DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** server that br
 
 It allows TCI-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, and RX/TX audio over a local network without running USB cables to the shack PC.
 
-I am not affiliated with DigiRig, just a happy customer.  DigiRig and DigiRig Mobile are products of https://digirig.net/.
+I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mobile are products of [digirig.net](https://digirig.net/).
 
 ---
 
@@ -23,6 +23,7 @@ I am not affiliated with DigiRig, just a happy customer.  DigiRig and DigiRig Mo
 - **Interactive Serial Console**: Built-in `help`, `status` rollup, `log` level control (`off`, `error`, `warn`, `tci`, `info`), `tci` / `tci disconnect`, `wifi`, and `audio` commands.
 
 > **Security & RF Safety Notice**
+>
 > - DigiBridge does **not** implement IQ streaming, authentication, or TLS encryption. Use only on a **trusted local network** — never expose port `50001` to the internet.
 > - Software unkey/watchdog safeguards are **not** hardware interlocks. Keep RF transmission safely inhibited until your board, cabling, and audio levels are verified.
 
@@ -42,12 +43,14 @@ I am not affiliated with DigiRig, just a happy customer.  DigiRig and DigiRig Mo
 ## Quick Start
 
 ### Prerequisites
+
 - **ESP-IDF v6.1** (target: `esp32s3`)
 - VS Code with the Espressif ESP-IDF extension, or an ESP-IDF v6.1 shell (`idf.py`)
 
 ### Build with `idf.py` (CLI)
 
 1. Set the target (first time only):
+
    ```bash
    idf.py set-target esp32s3
    ```
@@ -55,28 +58,35 @@ I am not affiliated with DigiRig, just a happy customer.  DigiRig and DigiRig Mo
 2. Build using the board and feature overlays in [config/](config):
 
    - **ESP32-S3-DevKitC-1 — full TCI RX + TX + CAT** (recommended):
+
      ```bash
      idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.devkitc1;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx" build
      ```
+
    - **ESP32-S3-USB-OTG — full TCI RX + TX + CAT**:
+
      ```bash
      idf.py -B build-otg -D SDKCONFIG=build-otg/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;config/sdkconfig.otg;config/sdkconfig.tci-rx;config/sdkconfig.tci-tx" build
      ```
+
    - **Receive-only TCI**: omit `config/sdkconfig.tci-tx`.
    - **TCI RX + CAT tuning/mode without PTT/TX audio**: replace `config/sdkconfig.tci-tx` with `config/sdkconfig.tci-control`.
 
    > **Note**: `SDKCONFIG_DEFAULTS` is only applied when generating a new `sdkconfig`. Delete `sdkconfig` (or use a fresh `-B <build-dir> -D SDKCONFIG=<build-dir>/sdkconfig`) when switching profiles. If your DevKitC-1 module has 8 MB flash instead of 16 MB, set **Serial flasher config -> Flash size** to `8 MB` in `idf.py menuconfig` (`partitions.csv` fits in both 8 MB and 16 MB).
 
 3. Optional interactive configuration:
+
    ```bash
    idf.py menuconfig
    ```
+
    Normal user settings are under **DigiBridge** (**Target board**, TCI RX/TX audio, CAT frequency/mode control, CAT PTT, half-duplex RX mute). Retained bench tests and instrumentation are under **DigiBridge -> Diagnostics**.
 
 ### Build with VS Code (ESP-IDF Extension)
 
 1. Open the repository folder in VS Code with ESP-IDF v6.1 configured.
 2. Optionally configure `.vscode/settings.json` for an isolated build profile:
+
    ```json
    {
        "idf.port": "COM56",
@@ -90,25 +100,31 @@ I am not affiliated with DigiRig, just a happy customer.  DigiRig and DigiRig Mo
        ]
    }
    ```
+
 3. Run **ESP-IDF: SDK Configuration Editor (menuconfig)** if you want to change board or feature options, then run **ESP-IDF: Build your project**, **ESP-IDF: Flash your project**, and **ESP-IDF: Monitor your device**.
 
 ### Flash & First Boot
+
 1. Connect the board's **USB-UART** port to your PC for flashing and console monitoring, and connect the **DigiRig Mobile** to the ESP32-S3 **native USB** port.
 2. First-time flash (writes bootloader, partition table, and app):
+
    ```bash
    idf.py -p <PORT> flash monitor
    ```
+
    Subsequent firmware updates (preserves saved NVS Wi-Fi/audio settings):
+
    ```bash
    idf.py -p <PORT> app-flash monitor
    ```
+
 3. On first boot, enter your Wi-Fi SSID and password when prompted (password is not echoed). Credentials are saved to NVS and restored automatically on future boots. If Wi-Fi fails to connect within 15 seconds on boot, the console automatically prompts for new credentials.
 
 ---
 
 ## Serial Console Commands
 
-Once booted, the console displays a `> ` prompt. Run `log off` or `log error` if you want to prevent periodic logs from scrolling menus off screen.
+Once booted, the console displays a `>` prompt. Run `log off` or `log error` if you want to prevent periodic logs from scrolling menus off screen.
 
 | Command | Description |
 | --- | --- |
@@ -116,13 +132,47 @@ Once booted, the console displays a `> ` prompt. Run `log off` or `log error` if
 | `status` | Print a rolled-up snapshot of board, uptime, heap, log level, Wi-Fi, TCI endpoint/client/last interval, and audio RX/TX state. |
 | `log [off\|error\|warn\|tci\|info]` | Show or set background log output (`tci` shows `tci_rx` stats plus warnings/errors). |
 | `tci` | Show TCI server endpoint, connected client `IP:port`, streaming state, and K3 VFO A. |
+| `tci port <1-65535\|default>` | Set and save the TCI server port in NVS (`default` = `50001`) and restart the server live. |
 | `tci disconnect` | Immediately disconnect the currently connected TCI client. |
-| `wifi` | Show associated SSID, BSSID, channel, RSSI, and Wi-Fi TX power mode/limit. |
+| `wifi` | Show associated SSID, BSSID, channel, RSSI, IPv4 (`static` or `DHCP`), and Wi-Fi TX power mode/limit. |
+| `wifi ip <ip> [mask] [gw]` | Set and save a static IPv4 address in NVS (omitted `mask`/`gw` inherit current values or `/24` + `.1`). |
+| `wifi ip dhcp` | Switch back to DHCP and save in NVS. |
+| `wifi bssid <mac\|auto>` | Pin and save a specific AP BSSID (`aa:bb:cc:dd:ee:ff`) in NVS, or return to `auto`. |
 | `wifi txpower <2-20\|auto>` | Pin and save Wi-Fi max TX power in dBm (`2-20`), or enable automatic close-range backoff (`auto`). |
 | `wifi clear` | Erase saved Wi-Fi SSID and password from NVS (next reboot will prompt). |
 | `audio` | Show RX software attenuation and TX USB codec state (dB, mute, range). |
 | `audio rx <0-100>` | Set and save software RX attenuation (`0` = mute, `100` = unity). |
 | `audio tx <0-100>` | Set and save USB codec TX volume (`0` = mute, `1-100` = quantized codec dB range). Must be run while TX is idle. |
+
+---
+
+## Troubleshooting
+
+### TCI audio dropouts on mesh Wi-Fi (`wifi bssid`)
+
+If `status` or `TCI interval` shows periodic 1–2 second `send max` spikes or weaker-than-expected RSSI, the ESP32-S3 may have associated with a distant mesh satellite instead of the nearest 2.4 GHz access point:
+
+1. Run `wifi` to see the current AP `BSSID`, channel, and `RSSI`.
+2. Pin the board to your nearest 2.4 GHz AP's BSSID (saved in NVS across reboots):
+
+   ```text
+   wifi bssid aa:bb:cc:dd:ee:ff
+   ```
+
+3. For best results on mesh routers, also disable mesh steering for the board's MAC address and pin it to the nearby 2.4 GHz node in the router UI.
+4. To undo BSSID pinning and allow automatic AP selection again:
+
+   ```text
+   wifi bssid auto
+   ```
+
+### Sustained packet loss at strong RSSI (`wifi txpower auto`)
+
+On boards sharing a single USB 5 V rail between the ESP32-S3 and DigiRig Mobile (such as an ESP32-S3-DevKitC-1 with a bridged USB-OTG jumper) or operating very close to an AP, `20 dBm` Wi-Fi TX bursts can cause sustained TCP stalls (`send avg >= 50 ms` with heavy packet drops):
+
+- **Automatic mode (default)**: `wifi txpower auto` steps Wi-Fi max TX power down along `20 -> 14 -> 11 -> 8 dBm` whenever `RSSI >= -65 dBm`, dropped frames exceed 20%, and `send avg >= 50 ms`. Once a lower level settles cleanly, it is saved to NVS and reused automatically on future boots; if RSSI later drops (`<= -70 dBm`), it steps back up.
+- **Re-run auto discovery**: Run `wifi txpower auto` to clear the saved level, reset to `20 dBm`, and re-discover the best level for a new location.
+- **Manual override**: Run `wifi txpower 11` (or any integer `2`–`20` dBm) to pin and save a fixed TX ceiling.
 
 ---
 
@@ -167,4 +217,3 @@ Once booted, the console displays a `> ` prompt. Run `log off` or `log error` if
 ## License
 
 DigiBridge is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE) for full terms. Third-party components and host tools remain under their respective licenses listed above.
-
