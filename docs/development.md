@@ -52,6 +52,11 @@ production defaults.
   ESP32-S3-DevKitC-1 Wi-Fi antenna by hand produced expected short audio gaps
   in SDRoxide with no DigiRig/USB errors and immediate clean recovery upon
   removing the hand.
+* Added an isolated lower-priority LAN Web UI (`main/web_ui.h`, `main/web_ui.cpp`,
+  `CONFIG_DIGIBRIDGE_WEB_UI`, port `80`) with HTTP Basic Auth backed by a
+  16-byte random salt and 1000-round PSA Crypto `SHA-256` hash in NVS
+  (fail-closed `403` until configured via USB serial `web auth`), plus live
+  `wifi set` (USB serial only), `wifi tx` alias, and `reboot` commands.
 
 ### Relocated validation notes (from README)
 

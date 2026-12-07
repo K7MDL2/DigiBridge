@@ -143,11 +143,12 @@ Once booted, the console displays a `>` prompt. Run `log off` or `log error` if 
 | `tci port <1-65535\|default>` | Set and save the TCI server port in NVS (`default` = `50001`) and restart the server live. |
 | `tci disconnect` | Immediately disconnect the currently connected TCI client. |
 | `wifi` | Show associated SSID, BSSID, channel, RSSI, IPv4 (`static` or `DHCP`), and Wi-Fi TX power mode/limit. |
+| `wifi set` | **USB serial console only.** Prompt for new Wi-Fi SSID and un-echoed password, save to NVS, and reconnect live without rebooting. |
 | `wifi ip <ip> [mask] [gw]` | Set and save a static IPv4 address in NVS (omitted `mask`/`gw` inherit current values or `/24` + `.1`). |
 | `wifi ip dhcp` | Switch back to DHCP and save in NVS. |
 | `wifi bssid <mac\|auto>` | Pin and save a specific AP BSSID (`aa:bb:cc:dd:ee:ff`) in NVS, or return to `auto`. |
-| `wifi txpower <2-20\|auto>` | Pin and save Wi-Fi max TX power in dBm (`2-20`), or enable automatic close-range backoff (`auto`). |
-| `wifi clear` | Erase saved Wi-Fi SSID and password from NVS (next reboot will prompt). |
+| `wifi txpower <2-20\|auto>` | Pin and save Wi-Fi max TX power in dBm (`2-20`), or enable automatic close-range backoff (`auto`); `wifi tx` is an alias. |
+| `wifi clear` | **USB serial console only.** Erase saved Wi-Fi SSID and password from NVS (next reboot will prompt). |
 | `audio` | Show RX software attenuation and TX USB codec state (dB, mute, range). |
 | `audio rx <0-100>` | Set and save software RX attenuation (`0` = mute, `100` = unity). |
 | `audio tx <0-100>` | Set and save USB codec TX volume (`0` = mute, `1-100` = quantized codec dB range). Must be run while TX is idle. |

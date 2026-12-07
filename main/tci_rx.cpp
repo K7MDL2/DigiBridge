@@ -2025,6 +2025,7 @@ static void print_console_help()
         "  tci port <1-65535|default>  Set/save TCI server port and restart server\n"
         "  tci disconnect              Disconnect the active TCI client immediately\n"
         "  wifi                        Show AP SSID, BSSID, channel, RSSI, IP, TX power\n"
+        "  wifi set                    Change/save Wi-Fi SSID and password live (USB serial only)\n"
         "  wifi ip <ip> [mask] [gw]    Set/save static IPv4 (or 'wifi ip dhcp')\n"
         "  wifi bssid <mac|auto>       Pin/save AP BSSID (aa:bb:cc:dd:ee:ff) or auto\n"
         "  wifi txpower <2-20|auto>    Pin/save TX power (dBm) or enable auto backoff\n"
@@ -2100,6 +2101,42 @@ static void prompt_web_auth_serial()
     }
     std::memset(pass1, 0, sizeof(pass1));
     std::memset(pass2, 0, sizeof(pass2));
+}
+
+static bool prompt_wifi_credentials(char *ssid, size_t ssid_size,
+                                    char *password, size_t password_size,
+                                    bool allow_empty_ssid);
+
+static void set_wifi_credentials_live()
+{
+    char new_ssid[33] = {};
+    char new_pass[64] = {};
+    if (!prompt_wifi_credentials(new_ssid, sizeof(new_ssid), new_pass, sizeof(new_pass), true)) {
+        std::printf("Wi-Fi credentials unchanged.\n");
+        return;
+    }
+    wifi_config_t cfg = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) {
+        std::memset(new_pass, 0, sizeof(new_pass));
+        std::printf("Saved to NVS, but could not read active Wi-Fi config; reboot to apply.\n");
+        return;
+    }
+    std::memset(cfg.sta.ssid, 0, sizeof(cfg.sta.ssid));
+    std::memset(cfg.sta.password, 0, sizeof(cfg.sta.password));
+    std::memcpy(cfg.sta.ssid, new_ssid, std::strlen(new_ssid));
+    std::memcpy(cfg.sta.password, new_pass, std::strlen(new_pass));
+    cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    std::memset(new_pass, 0, sizeof(new_pass));
+    const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    std::memset(&cfg, 0, sizeof(cfg));
+    if (err != ESP_OK) {
+        std::printf("Saved to NVS, but live update failed: %s (reboot to apply).\n",
+                    esp_err_to_name(err));
+        return;
+    }
+    std::printf("Wi-Fi credentials updated for '%s'; reconnecting live...\n", new_ssid);
+    esp_wifi_disconnect();
+    esp_wifi_connect();
 }
 
 static void execute_console_command(const char *raw_command, SemaphoreHandle_t done)
@@ -2186,6 +2223,14 @@ static void execute_console_command(const char *raw_command, SemaphoreHandle_t d
         print_wifi_status();
         return;
     }
+    if (std::strcmp(command, "wifi set") == 0) {
+        if (from_web) {
+            console_printf("Refused: 'wifi set' is only allowed on the USB serial console.\n");
+            return;
+        }
+        set_wifi_credentials_live();
+        return;
+    }
     if (std::strncmp(command, "wifi ip ", 8) == 0) {
         set_wifi_ip_cmd(command + 8);
         return;
@@ -2198,7 +2243,15 @@ static void execute_console_command(const char *raw_command, SemaphoreHandle_t d
         set_wifi_tx_power_cmd(command + 13);
         return;
     }
+    if (std::strncmp(command, "wifi tx ", 8) == 0) {
+        set_wifi_tx_power_cmd(command + 8);
+        return;
+    }
     if (std::strcmp(command, "wifi clear") == 0) {
+        if (from_web) {
+            console_printf("Refused: 'wifi clear' is only allowed on the USB serial console.\n");
+            return;
+        }
         const esp_err_t clear_err = clear_wifi_credentials();
         if (clear_err == ESP_OK) {
             console_printf("Saved Wi-Fi credentials cleared from NVS; reboot to enter new SSID/password.\n");
