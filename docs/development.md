@@ -56,6 +56,47 @@ production defaults.
   restoration (`RX 50%`, `TX 0%` muted with underlying `-13.75 dB`). Linux host
   execution remains untested.
 
+### Future consideration: GPA-100 BLE (CI-V), Band IO, and PTT IO
+
+Feasibility and performance impact assessment for integrating a Xiegu GPA-100
+BLE CI-V client (`0xFFE0`/`0xFFE1`), Band IO, and PTT IO (as implemented in
+[K7MDL2/TCI-BLE-CI-V-Bridge](https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge))
+into DigiBridge:
+
+* **Band IO and PTT IO (GPIOs)**: Trivial with negligible performance impact
+  (`< 10 us` on frequency/PTT change, `~0 B` RAM, no RF conflict). Avoid
+  `GPIO12`/`13`/`17`/`18` on `ESP32-S3-USB-OTG` (used for USB mux/VBUS power);
+  those pins are free on `ESP32-S3-DevKitC-1`.
+* **Internal DRAM constraint (primary hardware limit)**: Current DigiBridge
+  streaming leaves `~52-64 KB` free internal DRAM (`31.7 KB` largest block),
+  and ESP-IDF native NimBLE requires `~45-65 KB` internal DRAM. Adding NimBLE
+  without PSRAM would starve Wi-Fi/LwIP allocations. On `ESP32-S3-DevKitC-1`
+  (N16R8, 8 MB embedded PSRAM), enabling `CONFIG_SPIRAM=y` with
+  `CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y` (and optionally moving large
+  non-DMA buffers such as `audio_packets[]` / `ws_payload` to PSRAM) provides
+  ample headroom. On `ESP32-S3-USB-OTG`, adding NimBLE (`~200 KB` flash) would
+  also exceed the 1 MB `partitions-otg.csv` factory slot (`943 KB` current vs.
+  `3.3 MB` `ota_0` slot on `partitions.csv`).
+* **2.4 GHz Wi-Fi + BLE coexistence**: ESP32-S3 shares a single 2.4 GHz radio.
+  In steady-state connected operation (small ~10-byte CI-V frames on band/PTT
+  change at a 20–40 ms BLE connection interval), BLE uses `< 2-3%` airtime and
+  should keep RX audio drop-free within the 400 ms queue. Active BLE scanning
+  and aggressive 1 s reconnect loops (`kRetryMs = 1000`) consume 30–50%+ of
+  radio time and will cause TCI audio drops; mitigate with
+  `esp_coex_preference_set(ESP_COEX_PREFER_WIFI)`, console-only scanning, and
+  a 10–15 s reconnect backoff paused during active TX.
+* **CPU and USB audio timing**: Pin the NimBLE host task to Core 1 below
+  `usb_events` (priority 10) and `tcpip` (priority 18). Because the BLE
+  controller runs at high priority on Core 0 alongside Wi-Fi, re-validate TCI
+  TX audio (FT8) under coexistence before qualifying RF transmit.
+* **Porting, gating, and licensing**: Use ESP-IDF's native `bt` (NimBLE,
+  Apache-2.0) rather than Arduino/`NimBLE-Arduino`, and gate behind opt-in
+  Kconfig flags (`DIGIBRIDGE_GPA100_BLE` depending on `SPIRAM &&
+  BT_NIMBLE_ENABLED`, and a separate `DIGIBRIDGE_BAND_PTT_IO`). Both
+  `DigiBridge` and `TCI-BLE-CI-V-Bridge` are licensed under
+  `GPL-3.0-or-later`, so `gpa100_civ`, `gpa100_ble`, and `antenna_switch`
+  code can be shared directly between the two repositories.
+
 DigiBridge is an exploratory TCI server for connecting a conventional radio's
 CAT and audio through a DigiRig Mobile. Hardware and protocol choices are not
 yet settled. The ESP32-S3-USB-OTG board is the initial development platform;

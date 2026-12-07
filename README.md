@@ -174,6 +174,10 @@ On boards sharing a single USB 5 V rail between the ESP32-S3 and DigiRig Mobile 
 - **Re-run auto discovery**: Run `wifi txpower auto` to clear the saved level, reset to `20 dBm`, and re-discover the best level for a new location.
 - **Manual override**: Run `wifi txpower 11` (or any integer `2`–`20` dBm) to pin and save a fixed TX ceiling.
 
+### Brief `K3 reported TX/pseudo-TX ON (TQ)` on client disconnect
+
+When a TCI client disconnects or resets (`errno=104`), DigiBridge unconditionally sends a safety `RX;` CAT command. On an Elecraft K3 that is already idle in RX, the radio can briefly reply `TQ1;` (its "pseudo-TX" state) for ~600–700 ms before returning to `TQ0;` (`TX/pseudo-TX OFF`) without actually keying or transmitting. This is normal K3 behavior and harmless.
+
 ---
 
 ## Libraries, Components, and Licenses
@@ -216,4 +220,4 @@ On boards sharing a single USB 5 V rail between the ESP32-S3 and DigiRig Mobile 
 
 ## License
 
-DigiBridge is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE) for full terms. Third-party components and host tools remain under their respective licenses listed above.
+DigiBridge is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE) for full terms. Third-party ESP-IDF components (Apache-2.0, MIT, BSD-3-Clause) and host tools remain under their respective GPLv3-compatible licenses listed above, and Espressif's platform Wi-Fi/PHY libraries are linked as system libraries of ESP-IDF.
