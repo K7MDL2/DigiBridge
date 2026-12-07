@@ -6,7 +6,7 @@ It allows TCI-compatible desktop software (such as SDR / digital-mode clients) t
 
 This works for an Elecraft K3 today.  Other radios can be easily coded by adding their required equivalent CAT commands and creating a rig selection config option on the console.
 
-For LAN connected radios this project has little use.  For traditional analog interfaced radios, this allows a wireless interface with a local computer for use by programs that support TCI client functionality such as SDROxide.  That allows you to operate the radio from multiple locations without a normal computer nearby physically wired to the radio.
+For LAN connected radios this project has little use.  For traditional analog interfaced radios, this allows a wireless interface with a local computer for use by programs that support TCI client functionality such as SDROxide (https://github.com/dividebysandwich/sdroxide).  That allows you to operate the radio from multiple locations without a normal computer nearby physically wired to the radio.
 
 This is tested with SDROxide.  I plan to test with other TCI client-enabled apps as I find them.
 
