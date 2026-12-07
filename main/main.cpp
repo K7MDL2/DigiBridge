@@ -71,9 +71,6 @@ void cat_cancel_tx()
 #endif
     );
     awaiting_tx_reply.store(false);
-    portENTER_CRITICAL(&pending_freq_mux);
-    pending_freq.pending = false;
-    portEXIT_CRITICAL(&pending_freq_mux);
     if (control_queue) {
         xQueueReset(control_queue);
     }
@@ -476,62 +473,77 @@ extern "C" void app_main()
                     next_command = now;
                 }
                 if (!sequence[0] && !stop_tx.load()) {
-                    QueuedControl request = {};
-                    if (xQueueReceive(control_queue, &request, 0) == pdTRUE) {
-                        if (!tci_control_session(request.session) ||
-                            now - request.queued_at > pdMS_TO_TICKS(2000) ||
-                            (request.control.kind == CatControlKind::Ptt &&
-                             request.cancel_epoch != cancel_epoch.load())) {
-                            ESP_LOGW(TAG, "Discarding stale CAT control request");
-                        } else if (request.control.kind == CatControlKind::Frequency) {
-                            std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;",
-                                          request.control.value);
-                            ESP_LOGI(TAG, "TCI requested VFO A %" PRIu32 " Hz", request.control.value);
-                        } else if (request.control.kind == CatControlKind::Mode) {
-                            std::snprintf(sequence, sizeof(sequence), "MD%" PRIu32 ";%sMD;DT;",
-                                          request.control.value,
-                                          request.control.value == 6 || request.control.value == 9 ?
-                                          "DT0;" : "");
-                        } else if (request.control.kind == CatControlKind::Ptt) {
-#if CONFIG_DIGIBRIDGE_TCI_PTT
-                            if ((radio_mode.load() == 6 || radio_mode.load() == 9) &&
-                                data_mode.load() >= 2) {
-                                ESP_LOGE(TAG, "CAT PTT not supported in FSK-D or PSK-D; select DATA A");
-                                tci_stop_tx();
-                            } else {
-                                std::strcpy(sequence, "TX;TQ;");
-                                ESP_LOGW(TAG, "TCI requested K3 PTT ON");
-                            }
-#else
-                            ESP_LOGE(TAG, "Discarding disabled CAT PTT request");
-#endif
+                    // Service latest-wins frequency requests before control_queue so
+                    // split/repeater key-down tunes VFO A before TX; and key-up
+                    // restores RX frequency immediately after RX; completes.
+                    PendingFrequency pf = {};
+                    portENTER_CRITICAL(&pending_freq_mux);
+                    if (pending_freq.pending) {
+                        pf = pending_freq;
+                        pending_freq.pending = false;
+                    }
+                    portEXIT_CRITICAL(&pending_freq_mux);
+                    if (pf.pending) {
+                        if (!tci_control_session(pf.session) ||
+                            now - pf.queued_at > pdMS_TO_TICKS(2000)) {
+                            ESP_LOGW(TAG, "Discarding stale CAT frequency request");
                         } else {
-                            std::strcpy(sequence, "FA;MD;DT;TQ;");
-                        }
-                        if (sequence[0]) {
-                            sequence_session = request.session;
+                            std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;", pf.hz);
+                            ESP_LOGI(TAG, "TCI requested VFO A %" PRIu32 " Hz", pf.hz);
+                            sequence_session = pf.session;
                             receive_sequence = false;
                         }
                     } else {
-                        PendingFrequency pf = {};
-                        portENTER_CRITICAL(&pending_freq_mux);
-                        if (pending_freq.pending) {
-                            pf = pending_freq;
-                            pending_freq.pending = false;
-                        }
-                        portEXIT_CRITICAL(&pending_freq_mux);
-                        if (pf.pending) {
-                            if (!tci_control_session(pf.session) ||
-                                now - pf.queued_at > pdMS_TO_TICKS(2000)) {
-                                ESP_LOGW(TAG, "Discarding stale CAT frequency request");
+                        QueuedControl request = {};
+                        if (xQueueReceive(control_queue, &request, 0) == pdTRUE) {
+                            if (!tci_control_session(request.session) ||
+                                now - request.queued_at > pdMS_TO_TICKS(2000) ||
+                                (request.control.kind == CatControlKind::Ptt &&
+                                 request.cancel_epoch != cancel_epoch.load())) {
+                                ESP_LOGW(TAG, "Discarding stale CAT control request");
+                            } else if (request.control.kind == CatControlKind::Frequency) {
+                                std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;",
+                                              request.control.value);
+                                ESP_LOGI(TAG, "TCI requested VFO A %" PRIu32 " Hz", request.control.value);
+                            } else if (request.control.kind == CatControlKind::Mode) {
+                                const bool data_needed =
+                                    request.control.value == 6 || request.control.value == 9;
+                                if (radio_mode.load() == request.control.value &&
+                                    (!data_needed || data_mode.load() == 0)) {
+                                    // Already in the requested mode; skip redundant MD;/DT; round-trip.
+                                } else {
+                                    std::snprintf(sequence, sizeof(sequence), "MD%" PRIu32 ";%sMD;DT;",
+                                                  request.control.value,
+                                                  data_needed ? "DT0;" : "");
+                                }
+                            } else if (request.control.kind == CatControlKind::Ptt) {
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+                                if ((radio_mode.load() == 6 || radio_mode.load() == 9) &&
+                                    data_mode.load() >= 2) {
+                                    ESP_LOGE(TAG, "CAT PTT not supported in FSK-D or PSK-D; select DATA A");
+                                    tci_stop_tx();
+                                } else {
+                                    std::strcpy(sequence, "TX;TQ;");
+                                    ESP_LOGW(TAG, "TCI requested K3 PTT ON");
+                                }
+#else
+                                ESP_LOGE(TAG, "Discarding disabled CAT PTT request");
+#endif
                             } else {
-                                std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;", pf.hz);
-                                ESP_LOGI(TAG, "TCI requested VFO A %" PRIu32 " Hz", pf.hz);
-                                sequence_session = pf.session;
+                                std::strcpy(sequence, "FA;MD;DT;TQ;");
+                            }
+                            if (sequence[0]) {
+                                sequence_session = request.session;
                                 receive_sequence = false;
                             }
                         }
                     }
+                }
+                if (!sequence[0] && !stop_tx.load() && tci_tx_confirm_pending() &&
+                    now >= next_command) {
+                    std::strcpy(sequence, "TQ;");
+                    sequence_session = 0;
+                    receive_sequence = false;
                 }
                 if (!sequence[0] && now >= next_poll) {
 #if CONFIG_DIGIBRIDGE_TCI_PTT

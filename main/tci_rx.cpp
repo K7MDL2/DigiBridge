@@ -668,6 +668,15 @@ bool tci_tx_active()
 #endif
 }
 
+bool tci_tx_confirm_pending()
+{
+#if CONFIG_DIGIBRIDGE_TCI_PTT
+    return ptt_requested.load() && !transmitting.load() && client_fd.load() >= 0;
+#else
+    return false;
+#endif
+}
+
 void tci_rx_mode(unsigned radio_mode, unsigned radio_data_mode)
 {
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
@@ -701,6 +710,11 @@ void tci_rx_ptt(bool on)
         }
         status_revision.fetch_add(1);
         tci_rx_frequency(frequency.load());
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+        if (on && tci_tx_active()) {
+            tci_tx_request_audio();
+        }
+#endif
     }
 #endif
 }
@@ -1039,16 +1053,50 @@ static esp_err_t on_message(httpd_req_t *req)
             const uint32_t epoch = tci_tx_generation();
             const uint32_t frames = static_cast<uint32_t>(length / 4);
             portENTER_CRITICAL(&tx_credit_mux);
-            const bool credited = epoch == tci_tx_generation() &&
-                tci_tx_active() && frames <= chrono_credit;
-            if (credited) {
-                chrono_credit -= frames;
+            const bool active = epoch == tci_tx_generation() && tci_tx_active();
+            const bool chrono_ready = active && announced_tx_epoch == epoch;
+            const uint32_t available_credit = chrono_credit;
+            uint32_t excess_frames = 0;
+            bool credited = false;
+            if (chrono_ready) {
+                if (frames <= available_credit) {
+                    chrono_credit -= frames;
+                    credited = true;
+                } else {
+                    const uint32_t excess = frames - available_credit;
+                    if (tx_pending_frames + excess <= tx_window_frames + tx_chrono_frames) {
+                        chrono_credit = 0;
+                        tx_pending_frames += excess;
+                        excess_frames = excess;
+                        credited = true;
+                    }
+                }
             }
             portEXIT_CRITICAL(&tx_credit_mux);
+            if (!chrono_ready) {
+                if (active) {
+                    tci_tx_request_audio();
+                }
+                static uint32_t logged_early_epoch = UINT32_MAX;
+                if (logged_early_epoch != epoch) {
+                    logged_early_epoch = epoch;
+                    ESP_LOGW(TAG, "Ignoring early TX audio before %s (%" PRIu32 " frames)",
+                             active ? "TX_CHRONO grant" : "K3 TQ1 confirmation", frames);
+                }
+                return ESP_OK;
+            }
             if (!credited) {
-                ESP_LOGE(TAG, "TX audio exceeds outstanding chrono credit or belongs to inactive TX");
-                tci_stop_tx();
-                return ESP_FAIL;
+                static uint32_t logged_drop_epoch = UINT32_MAX;
+                if (logged_drop_epoch != epoch) {
+                    logged_drop_epoch = epoch;
+                    ESP_LOGW(TAG, "Dropping excess TX audio over chrono window (%" PRIu32 " > %" PRIu32 " frames)",
+                             frames, available_credit);
+                }
+                return ESP_OK;
+            }
+            if (excess_frames > 0) {
+                ESP_LOGW(TAG, "Absorbed %" PRIu32 " TX frames over chrono credit during startup transition",
+                         excess_frames);
             }
             const int64_t enqueue_start = esp_timer_get_time();
             err = audio_tx_enqueue(payload, length, epoch);

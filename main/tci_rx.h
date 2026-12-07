@@ -13,6 +13,7 @@ void tci_rx_mode(unsigned mode, unsigned data_mode);
 void tci_rx_ptt(bool transmitting);
 bool tci_control_session(uint32_t session);
 bool tci_tx_active();
+bool tci_tx_confirm_pending();
 uint32_t tci_session();
 uint32_t tci_tx_generation();
 void tci_tx_request_audio();
