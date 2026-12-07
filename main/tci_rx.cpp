@@ -1866,6 +1866,19 @@ static bool parse_mac(const char *text, uint8_t out[6])
     return true;
 }
 
+static esp_err_t apply_live_wifi_config(wifi_config_t *cfg)
+{
+    wifi_auto_reconnect.store(false);
+    (void)esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, cfg);
+    wifi_auto_reconnect.store(true);
+    if (err == ESP_OK) {
+        (void)esp_wifi_connect();
+    }
+    return err;
+}
+
 static void set_wifi_bssid_cmd(const char *arg)
 {
     while (*arg == ' ') {
@@ -1881,15 +1894,14 @@ static void set_wifi_bssid_cmd(const char *arg)
         cfg.sta.bssid_set = false;
         std::memset(cfg.sta.bssid, 0, sizeof(cfg.sta.bssid));
         wifi_bssid_pinned.store(false);
-        const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        const esp_err_t err = apply_live_wifi_config(&cfg);
         std::memset(&cfg, 0, sizeof(cfg));
         if (err != ESP_OK) {
-            console_printf("Cleared BSSID in NVS, but live update failed: %s\n", esp_err_to_name(err));
+            console_printf("Cleared BSSID in NVS, but live update failed: %s (reboot to apply).\n",
+                           esp_err_to_name(err));
             return;
         }
         console_printf("Wi-Fi BSSID set to auto (saved); reconnecting...\n");
-        esp_wifi_disconnect();
-        esp_wifi_connect();
         return;
     }
     uint8_t bssid[6] = {};
@@ -1907,7 +1919,7 @@ static void set_wifi_bssid_cmd(const char *arg)
     cfg.sta.bssid_set = true;
     std::memcpy(cfg.sta.bssid, bssid, 6);
     wifi_bssid_pinned.store(true);
-    const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    const esp_err_t err = apply_live_wifi_config(&cfg);
     std::memset(&cfg, 0, sizeof(cfg));
     if (err != ESP_OK) {
         console_printf("BSSID saved to NVS, but live update failed: %s (reboot to apply).\n", esp_err_to_name(err));
@@ -1915,8 +1927,6 @@ static void set_wifi_bssid_cmd(const char *arg)
     }
     console_printf("Wi-Fi BSSID pinned to %02x:%02x:%02x:%02x:%02x:%02x (saved); reconnecting...\n",
                    bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
-    esp_wifi_disconnect();
-    esp_wifi_connect();
 }
 
 static void print_wifi_status()
@@ -2175,7 +2185,7 @@ static void set_wifi_credentials_live()
     std::memcpy(cfg.sta.password, new_pass, std::strlen(new_pass));
     cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     std::memset(new_pass, 0, sizeof(new_pass));
-    const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    const esp_err_t err = apply_live_wifi_config(&cfg);
     std::memset(&cfg, 0, sizeof(cfg));
     if (err != ESP_OK) {
         std::printf("Saved to NVS, but live update failed: %s (reboot to apply).\n",
@@ -2183,8 +2193,6 @@ static void set_wifi_credentials_live()
         return;
     }
     std::printf("Wi-Fi credentials updated for '%s'; reconnecting live...\n", new_ssid);
-    esp_wifi_disconnect();
-    esp_wifi_connect();
 }
 
 static void execute_console_command(const char *raw_command, SemaphoreHandle_t done)
