@@ -4,6 +4,8 @@ DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** server that br
 
 It allows TCI-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, and RX/TX audio over a local network without running USB cables to the shack PC.
 
+I am not affiliated with DigiRig, just a happy customer.  DigiRig and DigiRig Mobile are products of https://digirig.net/.
+
 ---
 
 ## Features
