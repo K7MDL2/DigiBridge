@@ -26,7 +26,7 @@ static const char *TAG = "audio_test";
 #if CONFIG_DIGIBRIDGE_UAC_PRIORITY_TEST
 static constexpr size_t uac_event_task_priority = CONFIG_DIGIBRIDGE_UAC_TEST_PRIORITY;
 #else
-static constexpr size_t uac_event_task_priority = 5;
+static constexpr size_t uac_event_task_priority = 12;
 #endif
 static_assert(uac_event_task_priority > 0 && uac_event_task_priority < configMAX_PRIORITIES);
 static QueueHandle_t events;
@@ -861,7 +861,7 @@ esp_err_t start_audio_capture_diagnostic()
     }
 #endif
     TaskHandle_t playback_task = nullptr;
-    if (xTaskCreate(output_task, "audio_output", 6144, nullptr, 5, &playback_task) != pdPASS) {
+    if (xTaskCreatePinnedToCore(output_task, "audio_output", 6144, nullptr, 7, &playback_task, 1) != pdPASS) {
         vTaskDelete(capture_task);
         vQueueDelete(output_events);
         vQueueDelete(events);
@@ -875,7 +875,7 @@ esp_err_t start_audio_capture_diagnostic()
     config.create_background_task = true;
     config.task_priority = uac_event_task_priority;
     config.stack_size = 4096;
-    config.core_id = tskNO_AFFINITY;
+    config.core_id = 1;
     config.callback = on_driver_event;
     esp_err_t err = uac_host_install(&config);
     if (err != ESP_OK) {

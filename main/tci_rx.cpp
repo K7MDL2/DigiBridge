@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <unistd.h>
 #if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
 #include <cmath>
@@ -316,7 +317,6 @@ static void maybe_adjust_wifi_tx_power(uint32_t captured, uint32_t dropped,
 }
 
 struct AudioPacket {
-    std::atomic<bool> used{false};
     uint32_t generation;
     int fd;
     size_t length;
@@ -329,11 +329,53 @@ struct AudioFrame {
 };
 static_assert(sizeof(float) == 4 && offsetof(AudioFrame, samples) == 64,
               "TCI audio requires a 64-byte header and float32 samples");
-#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
-static AudioPacket audio_packets[20];
+#if CONFIG_SPIRAM
+static constexpr size_t kPsramAudioPacketSlots = 65;  // 64 usable FIFO slots (1280 ms)
+static constexpr size_t kFallbackAudioPacketSlots = 21;
+static AudioPacket *audio_packets = nullptr;
+static size_t audio_packet_count = 0;
+
+static void init_audio_packet_pool()
+{
+    if (audio_packets) {
+        return;
+    }
+    void *mem = heap_caps_malloc(kPsramAudioPacketSlots * sizeof(AudioPacket),
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t count = kPsramAudioPacketSlots;
+    bool in_psram = (mem != nullptr);
+    if (!mem) {
+        count = kFallbackAudioPacketSlots;
+        mem = heap_caps_malloc(count * sizeof(AudioPacket),
+                               MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!mem) {
+        ESP_LOGE(TAG, "Cannot allocate TCI RX audio packet pool");
+        return;
+    }
+    auto *pool = static_cast<AudioPacket *>(mem);
+    for (size_t i = 0; i < count; ++i) {
+        new (&pool[i]) AudioPacket();
+    }
+    audio_packets = pool;
+    audio_packet_count = count;
+    ESP_LOGI(TAG, "TCI RX audio buffer: %u slots (%u ms) in %s",
+             static_cast<unsigned>(count - 1),
+             static_cast<unsigned>((count - 1) * 20),
+             in_psram ? "PSRAM" : "internal RAM");
+}
 #else
-static AudioPacket audio_packets[64];
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+static AudioPacket audio_packets[21];
+#else
+static AudioPacket audio_packets[65];
 #endif
+static constexpr size_t audio_packet_count = sizeof(audio_packets) / sizeof(audio_packets[0]);
+static void init_audio_packet_pool() {}
+#endif
+static std::atomic<size_t> audio_ring_head{0};
+static std::atomic<size_t> audio_ring_tail{0};
+static std::atomic<bool> audio_work_queued{false};
 static AudioFrame audio_frame;
 
 static void record_max(std::atomic<uint32_t> &maximum, uint32_t value)
@@ -418,51 +460,76 @@ static void close_client(httpd_handle_t handle, int fd)
     }
 }
 
-static void send_audio_work(void *arg)
+static void send_audio_work(void *)
 {
-    auto *packet = static_cast<AudioPacket *>(arg);
-    const bool live = packet->fd == client_fd.load() &&
-        packet->generation == generation.load() && streaming.load();
-#if CONFIG_DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
-    if (live && tci_tx_active()) {
-        interval_muted.fetch_add(packet->length / 2);
-    } else
-#endif
-    if (live) {
-        const int64_t send_started = esp_timer_get_time();
-        record_max(max_queue_us, static_cast<uint32_t>(send_started - packet->queued_at));
-        std::memset(audio_frame.header, 0, sizeof(audio_frame.header));
-        audio_frame.header[1] = 48000;
-        audio_frame.header[2] = 3;
-        audio_frame.header[5] = packet->length;
-        audio_frame.header[6] = 1;
-        audio_frame.header[7] = 2;
-        const float rx_gain = audio_rx_gain();
-        for (size_t i = 0; i < packet->length / 2; ++i) {
-            const uint16_t bits = static_cast<uint16_t>(packet->pcm[2 * i]) |
-                                  (static_cast<uint16_t>(packet->pcm[2 * i + 1]) << 8);
-            const float sample = (static_cast<int16_t>(bits) / 32768.0f) * rx_gain;
-            audio_frame.samples[2 * i] = sample;
-            audio_frame.samples[2 * i + 1] = sample;
+    // Drain a bounded batch per httpd work item so ctrl_sock never overflows
+    // and control/chrono/WS-RX handlers interleave promptly between batches.
+    static constexpr size_t kMaxBatch = 4;
+    const auto handle = server.load();
+    for (size_t sent_in_batch = 0; sent_in_batch < kMaxBatch; ++sent_in_batch) {
+        const size_t head = audio_ring_head.load(std::memory_order_relaxed);
+        const size_t tail = audio_ring_tail.load(std::memory_order_acquire);
+        if (head == tail) {
+            break;
         }
-        httpd_ws_frame_t frame = {};
-        frame.type = HTTPD_WS_TYPE_BINARY;
-        frame.payload = reinterpret_cast<uint8_t *>(audio_frame.header);
-        frame.len = sizeof(audio_frame.header) + packet->length * sizeof(float);
-        const auto handle = server.load();
-        const esp_err_t err = httpd_ws_send_frame_async(handle, packet->fd, &frame);
-        const uint32_t send_us = static_cast<uint32_t>(esp_timer_get_time() - send_started);
-        record_max(max_send_us, send_us);
-        interval_send_us.fetch_add(send_us);
-        interval_sends.fetch_add(1);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "TCI audio send failed: %s", esp_err_to_name(err));
-            httpd_sess_trigger_close(handle, packet->fd);
-        } else {
-            interval_sent.fetch_add(packet->length / 2);
+        const AudioPacket &packet = audio_packets[head];
+        const bool live = packet.fd == client_fd.load() &&
+            packet.generation == generation.load() && streaming.load();
+        bool send_failed = false;
+#if CONFIG_DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
+        if (live && tci_tx_active()) {
+            interval_muted.fetch_add(packet.length / 2);
+        } else
+#endif
+        if (live) {
+            const int64_t send_started = esp_timer_get_time();
+            record_max(max_queue_us, static_cast<uint32_t>(send_started - packet.queued_at));
+            std::memset(audio_frame.header, 0, sizeof(audio_frame.header));
+            audio_frame.header[1] = 48000;
+            audio_frame.header[2] = 3;
+            audio_frame.header[5] = packet.length;
+            audio_frame.header[6] = 1;
+            audio_frame.header[7] = 2;
+            const float rx_gain = audio_rx_gain();
+            for (size_t i = 0; i < packet.length / 2; ++i) {
+                const uint16_t bits = static_cast<uint16_t>(packet.pcm[2 * i]) |
+                                      (static_cast<uint16_t>(packet.pcm[2 * i + 1]) << 8);
+                const float sample = (static_cast<int16_t>(bits) / 32768.0f) * rx_gain;
+                audio_frame.samples[2 * i] = sample;
+                audio_frame.samples[2 * i + 1] = sample;
+            }
+            httpd_ws_frame_t frame = {};
+            frame.type = HTTPD_WS_TYPE_BINARY;
+            frame.payload = reinterpret_cast<uint8_t *>(audio_frame.header);
+            frame.len = sizeof(audio_frame.header) + packet.length * sizeof(float);
+            const esp_err_t err = httpd_ws_send_frame_async(handle, packet.fd, &frame);
+            const uint32_t send_us = static_cast<uint32_t>(esp_timer_get_time() - send_started);
+            record_max(max_send_us, send_us);
+            interval_send_us.fetch_add(send_us);
+            interval_sends.fetch_add(1);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "TCI audio send failed: %s", esp_err_to_name(err));
+                httpd_sess_trigger_close(handle, packet.fd);
+                send_failed = true;
+            } else {
+                interval_sent.fetch_add(packet.length / 2);
+            }
+        }
+        audio_ring_head.store((head + 1) % audio_packet_count, std::memory_order_release);
+        if (send_failed) {
+            break;
         }
     }
-    packet->used.store(false);
+    audio_work_queued.store(false, std::memory_order_release);
+    if (handle &&
+        audio_ring_head.load(std::memory_order_acquire) !=
+            audio_ring_tail.load(std::memory_order_acquire)) {
+        if (!audio_work_queued.exchange(true, std::memory_order_acq_rel)) {
+            if (httpd_queue_work(handle, send_audio_work, nullptr) != ESP_OK) {
+                audio_work_queued.store(false, std::memory_order_release);
+            }
+        }
+    }
 }
 
 void tci_rx_audio(const uint8_t *pcm, size_t length)
@@ -517,15 +584,12 @@ void tci_rx_audio(const uint8_t *pcm, size_t length)
         return;
     }
 #endif
-    AudioPacket *packet = nullptr;
-    for (auto &candidate : audio_packets) {
-        bool expected = false;
-        if (candidate.used.compare_exchange_strong(expected, true)) {
-            packet = &candidate;
-            break;
-        }
+    if (!audio_packets || audio_packet_count < 2) {
+        return;
     }
-    if (!packet) {
+    const size_t tail = audio_ring_tail.load(std::memory_order_relaxed);
+    const size_t next_tail = (tail + 1) % audio_packet_count;
+    if (next_tail == audio_ring_head.load(std::memory_order_acquire)) {
         interval_dropped.fetch_add(length / 2);
         const uint32_t dropped = audio_drops.fetch_add(1) + 1;
         if (dropped == 1 || dropped % 100 == 0) {
@@ -533,16 +597,19 @@ void tci_rx_audio(const uint8_t *pcm, size_t length)
         }
         return;
     }
-    packet->fd = client_fd.load();
-    packet->generation = generation.load();
-    packet->length = length;
-    packet->queued_at = esp_timer_get_time();
-    std::memcpy(packet->pcm, pcm, length);
-    const esp_err_t err = httpd_queue_work(handle, send_audio_work, packet);
-    if (err != ESP_OK) {
-        packet->used.store(false);
-        interval_dropped.fetch_add(length / 2);
-        ESP_LOGW(TAG, "Cannot queue TCI audio: %s", esp_err_to_name(err));
+    AudioPacket &packet = audio_packets[tail];
+    packet.fd = client_fd.load();
+    packet.generation = generation.load();
+    packet.length = length;
+    packet.queued_at = esp_timer_get_time();
+    std::memcpy(packet.pcm, pcm, length);
+    audio_ring_tail.store(next_tail, std::memory_order_release);
+    if (!audio_work_queued.exchange(true, std::memory_order_acq_rel)) {
+        const esp_err_t err = httpd_queue_work(handle, send_audio_work, nullptr);
+        if (err != ESP_OK) {
+            audio_work_queued.store(false, std::memory_order_release);
+            ESP_LOGW(TAG, "Cannot queue TCI audio: %s", esp_err_to_name(err));
+        }
     }
 }
 
@@ -2703,6 +2770,7 @@ static void synthetic_audio_task(void *)
 
 esp_err_t start_tci_rx()
 {
+    init_audio_packet_pool();
 #if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
     if (xTaskCreate(synthetic_audio_task, "tci_synthetic", 4096, nullptr, 5, nullptr) != pdPASS) {
         return ESP_ERR_NO_MEM;
