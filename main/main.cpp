@@ -34,6 +34,14 @@ struct QueuedControl {
     TickType_t queued_at;
 };
 static QueueHandle_t control_queue;
+struct PendingFrequency {
+    bool pending = false;
+    uint32_t hz = 0;
+    uint32_t session = 0;
+    TickType_t queued_at = 0;
+};
+static portMUX_TYPE pending_freq_mux = portMUX_INITIALIZER_UNLOCKED;
+static PendingFrequency pending_freq;
 static std::atomic<uint32_t> cancel_epoch{0};
 static std::atomic<bool> stop_tx{
 #if CONFIG_DIGIBRIDGE_TCI_PTT
@@ -63,6 +71,9 @@ void cat_cancel_tx()
 #endif
     );
     awaiting_tx_reply.store(false);
+    portENTER_CRITICAL(&pending_freq_mux);
+    pending_freq.pending = false;
+    portEXIT_CRITICAL(&pending_freq_mux);
     if (control_queue) {
         xQueueReset(control_queue);
     }
@@ -98,6 +109,12 @@ esp_err_t cat_queue_control(const CatControl &control, uint32_t session)
         ) {
         ESP_LOGW("digibridge", "CAT control rejected: radio status missing or stale");
         return ESP_ERR_INVALID_STATE;
+    }
+    if (control.kind == CatControlKind::Frequency) {
+        portENTER_CRITICAL(&pending_freq_mux);
+        pending_freq = {true, control.value, session, now};
+        portEXIT_CRITICAL(&pending_freq_mux);
+        return ESP_OK;
     }
     QueuedControl command{control, session, cancel_epoch.load(), now};
     if (xQueueSend(control_queue, &command, 0) != pdTRUE) {
@@ -495,6 +512,25 @@ extern "C" void app_main()
                             sequence_session = request.session;
                             receive_sequence = false;
                         }
+                    } else {
+                        PendingFrequency pf = {};
+                        portENTER_CRITICAL(&pending_freq_mux);
+                        if (pending_freq.pending) {
+                            pf = pending_freq;
+                            pending_freq.pending = false;
+                        }
+                        portEXIT_CRITICAL(&pending_freq_mux);
+                        if (pf.pending) {
+                            if (!tci_control_session(pf.session) ||
+                                now - pf.queued_at > pdMS_TO_TICKS(2000)) {
+                                ESP_LOGW(TAG, "Discarding stale CAT frequency request");
+                            } else {
+                                std::snprintf(sequence, sizeof(sequence), "FA%011" PRIu32 ";FA;", pf.hz);
+                                ESP_LOGI(TAG, "TCI requested VFO A %" PRIu32 " Hz", pf.hz);
+                                sequence_session = pf.session;
+                                receive_sequence = false;
+                            }
+                        }
                     }
                 }
                 if (!sequence[0] && now >= next_poll) {
@@ -514,7 +550,7 @@ extern "C" void app_main()
                         sequence[0] = '\0';
                         tci_stop_tx();
                     } else {
-                        next_command = now + pdMS_TO_TICKS(100);
+                        next_command = now + pdMS_TO_TICKS(40);
                     }
                 }
 #else

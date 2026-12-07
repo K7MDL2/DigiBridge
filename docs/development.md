@@ -40,6 +40,18 @@ production defaults.
 * Added `help`, `status` (rolled-up system/Wi-Fi/TCI/audio snapshot), `log`
   presets (`off`, `error`, `warn`, `tci`, `info`), interrupt-driven UART RX
   with echo and `>` prompt, and a 15-second boot Wi-Fi fallback prompt.
+* Added latest-wins CAT frequency coalescing (`pending_freq`) and tightened
+  CAT inter-command pacing from `100 ms` to `40 ms` in `main/main.cpp` so rapid
+  mouse-wheel tuning in SDRoxide jumps directly to the final VFO frequency
+  without FIFO backlog or dial snap-back.
+* **2026-12-07 resilience & soak checks**: A 59-minute continuous Windows soak
+  with pinned BSSID (`22:87:ba:74:d3:88`), `LWIP_TCP_RTO_TIME=400`,
+  `LWIP_TCP_SACK_OUT=y`, and the non-blocking TCI client socket fix in
+  `sdroxide` (`dividebysandwich/sdroxide#1048`) ran with zero WebSocket
+  disconnects and zero USB audio read timeouts. Intentionally shielding the
+  ESP32-S3-DevKitC-1 Wi-Fi antenna by hand produced expected short audio gaps
+  in SDRoxide with no DigiRig/USB errors and immediate clean recovery upon
+  removing the hand.
 
 ### Relocated validation notes (from README)
 
