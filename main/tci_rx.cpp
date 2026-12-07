@@ -5,10 +5,12 @@
 #include "tci_rx.h"
 #include "audio_capture.h"
 #include "board_config.h"
+#include "web_ui.h"
 
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +26,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -1311,6 +1314,61 @@ static bool read_line(char *out, size_t capacity, bool echo = true)
 }
 
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+struct ConsoleSink {
+    char *buf = nullptr;
+    size_t cap = 0;
+    size_t len = 0;
+};
+static SemaphoreHandle_t console_exec_mux = nullptr;
+static SemaphoreHandle_t console_done_sem = nullptr;
+static ConsoleSink *active_console_sink = nullptr;
+
+static void console_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void console_printf(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    if (active_console_sink && active_console_sink->buf && active_console_sink->cap > 0) {
+        if (active_console_sink->len + 1 < active_console_sink->cap) {
+            const int n = std::vsnprintf(active_console_sink->buf + active_console_sink->len,
+                                         active_console_sink->cap - active_console_sink->len,
+                                         fmt, args);
+            if (n > 0) {
+                const size_t added = static_cast<size_t>(n);
+                active_console_sink->len =
+                    (active_console_sink->len + added < active_console_sink->cap)
+                        ? (active_console_sink->len + added)
+                        : (active_console_sink->cap - 1);
+            }
+        }
+    } else {
+        std::vprintf(fmt, args);
+    }
+    va_end(args);
+}
+
+static void reboot_timer_cb(void *)
+{
+    esp_restart();
+}
+
+static void schedule_reboot()
+{
+    tci_stop_tx();
+    streaming.store(false);
+    static esp_timer_handle_t reboot_timer = nullptr;
+    if (!reboot_timer) {
+        esp_timer_create_args_t args = {};
+        args.callback = reboot_timer_cb;
+        args.name = "digibridge_reboot";
+        if (esp_timer_create(&args, &reboot_timer) != ESP_OK) {
+            esp_restart();
+            return;
+        }
+    }
+    esp_timer_start_once(reboot_timer, 300000);
+}
+
 struct AudioLevelRequest {
     AudioLevelCommand command;
     AudioLevelState state;
@@ -1331,33 +1389,43 @@ static void print_tci_status()
     const int fd = client_fd.load();
     char peer[sizeof(client_peer)];
     get_client_peer(peer, sizeof(peer));
-    std::printf("TCI server: %s; port: %u; client: %s (%s); RX streaming: %s.\n",
-                server.load() ? "running" : "stopped", tci_server_port.load(),
-                fd >= 0 ? peer : "none",
-                fd >= 0 ? "occupied" : "available",
-                streaming.load() ? "enabled" : "disabled");
+    console_printf("TCI server: %s; port: %u; client: %s (%s); RX streaming: %s.\n",
+                   server.load() ? "running" : "stopped", tci_server_port.load(),
+                   fd >= 0 ? peer : "none",
+                   fd >= 0 ? "occupied" : "available",
+                   streaming.load() ? "enabled" : "disabled");
     const uint32_t hz = frequency.load();
     if (hz) {
-        std::printf("K3 VFO A: %" PRIu32 " Hz.\n", hz);
+        console_printf("K3 VFO A: %" PRIu32 " Hz.\n", hz);
     } else {
-        std::printf("K3 VFO unavailable; new TCI connections will be refused.\n");
+        console_printf("K3 VFO unavailable; new TCI connections will be refused.\n");
     }
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     if (!netif) {
-        ESP_LOGE(TAG, "Cannot find Wi-Fi station interface for TCI status");
+        console_printf("Cannot find Wi-Fi station interface for TCI status.\n");
         return;
     }
     esp_netif_ip_info_t info = {};
     const esp_err_t err = esp_netif_get_ip_info(netif, &info);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Cannot read TCI IP address: %s", esp_err_to_name(err));
+        console_printf("Cannot read TCI IP address: %s.\n", esp_err_to_name(err));
         return;
     }
     if (!esp_netif_is_netif_up(netif) || info.ip.addr == 0) {
-        std::printf("TCI endpoint unavailable: Wi-Fi has no active IPv4 address.\n");
+        console_printf("TCI endpoint unavailable: Wi-Fi has no active IPv4 address.\n");
         return;
     }
-    std::printf("TCI endpoint: ws://" IPSTR ":%u/\n", IP2STR(&info.ip), tci_server_port.load());
+    console_printf("TCI endpoint: ws://" IPSTR ":%u/\n", IP2STR(&info.ip), tci_server_port.load());
+#if CONFIG_DIGIBRIDGE_WEB_UI
+    char web_user[33] = {};
+    if (web_ui_auth_username(web_user, sizeof(web_user))) {
+        console_printf("Web UI: http://" IPSTR ":%u/ (login user: %s)\n",
+                       IP2STR(&info.ip), static_cast<unsigned>(CONFIG_DIGIBRIDGE_WEB_PORT), web_user);
+    } else {
+        console_printf("Web UI: http://" IPSTR ":%u/ (LOCKED — run 'web auth' on USB serial console)\n",
+                       IP2STR(&info.ip), static_cast<unsigned>(CONFIG_DIGIBRIDGE_WEB_PORT));
+    }
+#endif
 }
 
 static void disconnect_tci_client()
@@ -1365,7 +1433,7 @@ static void disconnect_tci_client()
     const auto handle = server.load();
     const int fd = client_fd.load();
     if (!handle || fd < 0) {
-        std::printf("No TCI client connected.\n");
+        console_printf("No TCI client connected.\n");
         return;
     }
     char peer[sizeof(client_peer)];
@@ -1376,10 +1444,10 @@ static void disconnect_tci_client()
     (void)shutdown(fd, SHUT_RDWR);
     const esp_err_t err = httpd_sess_trigger_close(handle, fd);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Cannot disconnect TCI client %s: %s", peer, esp_err_to_name(err));
+        console_printf("Cannot disconnect TCI client %s: %s\n", peer, esp_err_to_name(err));
         return;
     }
-    std::printf("Disconnecting TCI client %s.\n", peer);
+    console_printf("Disconnecting TCI client %s.\n", peer);
 }
 
 static bool load_wifi_credentials(char *ssid, size_t ssid_size,
@@ -1584,7 +1652,7 @@ static void set_tci_port_cmd(const char *arg)
         char *end = nullptr;
         const long parsed = std::strtol(arg, &end, 10);
         if (end == arg || *end != '\0' || parsed < 1 || parsed > 65535) {
-            std::printf("Invalid port; use 'tci port <1-65535|default>'.\n");
+            console_printf("Invalid port; use 'tci port <1-65535|default>'.\n");
             return;
         }
         new_port = static_cast<uint16_t>(parsed);
@@ -1592,11 +1660,11 @@ static void set_tci_port_cmd(const char *arg)
     const esp_err_t save_err = reset_default ? clear_nvs_key(kWifiNvsTciPortKey)
                                              : save_tci_port(new_port);
     if (save_err != ESP_OK) {
-        std::printf("Could not save TCI port to NVS: %s\n", esp_err_to_name(save_err));
+        console_printf("Could not save TCI port to NVS: %s\n", esp_err_to_name(save_err));
         return;
     }
     if (new_port == tci_server_port.load()) {
-        std::printf("TCI port already %u (saved).\n", new_port);
+        console_printf("TCI port already %u (saved).\n", new_port);
         return;
     }
     tci_stop_tx();
@@ -1614,11 +1682,11 @@ static void set_tci_port_cmd(const char *arg)
     tci_server_port.store(new_port);
     const esp_err_t start_err = start_server();
     if (start_err != ESP_OK) {
-        std::printf("TCI port %u saved, but server restart failed: %s (reboot to apply).\n",
-                    new_port, esp_err_to_name(start_err));
+        console_printf("TCI port %u saved, but server restart failed: %s (reboot to apply).\n",
+                       new_port, esp_err_to_name(start_err));
         return;
     }
-    std::printf("TCI port set to %u, saved to NVS, and server restarted.\n", new_port);
+    console_printf("TCI port set to %u, saved to NVS, and server restarted.\n", new_port);
 }
 
 static bool parse_ipv4(const char *text, esp_ip4_addr_t &out)
@@ -1638,22 +1706,22 @@ static void set_wifi_ip_cmd(const char *arg)
     }
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     if (!netif) {
-        std::printf("Wi-Fi station interface not available.\n");
+        console_printf("Wi-Fi station interface not available.\n");
         return;
     }
     if (std::strcmp(arg, "dhcp") == 0) {
         const esp_err_t clear_err = clear_static_ip_config();
         if (clear_err != ESP_OK) {
-            std::printf("Could not save DHCP mode to NVS: %s\n", esp_err_to_name(clear_err));
+            console_printf("Could not save DHCP mode to NVS: %s\n", esp_err_to_name(clear_err));
             return;
         }
         const esp_err_t err = apply_ip_config(netif, false, nullptr);
         if (err != ESP_OK) {
-            std::printf("DHCP mode saved, but failed to apply live: %s (reboot to apply).\n",
-                        esp_err_to_name(err));
+            console_printf("DHCP mode saved, but failed to apply live: %s (reboot to apply).\n",
+                           esp_err_to_name(err));
             return;
         }
-        std::printf("Wi-Fi IP set to DHCP and saved to NVS.\n");
+        console_printf("Wi-Fi IP set to DHCP and saved to NVS.\n");
         return;
     }
     char ip_str[20] = {};
@@ -1661,12 +1729,12 @@ static void set_wifi_ip_cmd(const char *arg)
     char gw_str[20] = {};
     const int count = std::sscanf(arg, "%19s %19s %19s", ip_str, mask_str, gw_str);
     if (count < 1) {
-        std::printf("Usage: wifi ip <ip> [netmask] [gateway] | wifi ip dhcp\n");
+        console_printf("Usage: wifi ip <ip> [netmask] [gateway] | wifi ip dhcp\n");
         return;
     }
     esp_netif_ip_info_t info = {};
     if (!parse_ipv4(ip_str, info.ip) || info.ip.addr == 0) {
-        std::printf("Invalid IPv4 address '%s'.\n", ip_str);
+        console_printf("Invalid IPv4 address '%s'.\n", ip_str);
         return;
     }
     esp_netif_ip_info_t current = {};
@@ -1674,7 +1742,7 @@ static void set_wifi_ip_cmd(const char *arg)
                                current.netmask.addr != 0);
     if (count >= 2) {
         if (!parse_ipv4(mask_str, info.netmask) || info.netmask.addr == 0) {
-            std::printf("Invalid netmask '%s'.\n", mask_str);
+            console_printf("Invalid netmask '%s'.\n", mask_str);
             return;
         }
     } else if (have_current) {
@@ -1684,7 +1752,7 @@ static void set_wifi_ip_cmd(const char *arg)
     }
     if (count >= 3) {
         if (!parse_ipv4(gw_str, info.gw)) {
-            std::printf("Invalid gateway '%s'.\n", gw_str);
+            console_printf("Invalid gateway '%s'.\n", gw_str);
             return;
         }
     } else if (have_current && current.gw.addr != 0) {
@@ -1695,17 +1763,17 @@ static void set_wifi_ip_cmd(const char *arg)
 
     const esp_err_t save_err = save_static_ip_config(info);
     if (save_err != ESP_OK) {
-        std::printf("Could not save static IP to NVS: %s\n", esp_err_to_name(save_err));
+        console_printf("Could not save static IP to NVS: %s\n", esp_err_to_name(save_err));
         return;
     }
     const esp_err_t err = apply_ip_config(netif, true, &info);
     if (err != ESP_OK) {
-        std::printf("Static IP saved to NVS, but failed to apply live: %s (reboot to apply).\n",
-                    esp_err_to_name(err));
+        console_printf("Static IP saved to NVS, but failed to apply live: %s (reboot to apply).\n",
+                       esp_err_to_name(err));
         return;
     }
-    std::printf("Static IP set and saved: " IPSTR " mask " IPSTR " gw " IPSTR ".\n",
-                IP2STR(&info.ip), IP2STR(&info.netmask), IP2STR(&info.gw));
+    console_printf("Static IP set and saved: " IPSTR " mask " IPSTR " gw " IPSTR ".\n",
+                   IP2STR(&info.ip), IP2STR(&info.netmask), IP2STR(&info.gw));
 }
 
 static bool load_wifi_bssid(uint8_t bssid[6])
@@ -1757,7 +1825,7 @@ static void set_wifi_bssid_cmd(const char *arg)
     }
     wifi_config_t cfg = {};
     if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) {
-        std::printf("Cannot read current Wi-Fi config.\n");
+        console_printf("Cannot read current Wi-Fi config.\n");
         return;
     }
     if (std::strcmp(arg, "auto") == 0) {
@@ -1768,10 +1836,10 @@ static void set_wifi_bssid_cmd(const char *arg)
         const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
         std::memset(&cfg, 0, sizeof(cfg));
         if (err != ESP_OK) {
-            std::printf("Cleared BSSID in NVS, but live update failed: %s\n", esp_err_to_name(err));
+            console_printf("Cleared BSSID in NVS, but live update failed: %s\n", esp_err_to_name(err));
             return;
         }
-        std::printf("Wi-Fi BSSID set to auto (saved); reconnecting...\n");
+        console_printf("Wi-Fi BSSID set to auto (saved); reconnecting...\n");
         esp_wifi_disconnect();
         esp_wifi_connect();
         return;
@@ -1779,13 +1847,13 @@ static void set_wifi_bssid_cmd(const char *arg)
     uint8_t bssid[6] = {};
     if (!parse_mac(arg, bssid)) {
         std::memset(&cfg, 0, sizeof(cfg));
-        std::printf("Invalid BSSID '%s'; use 'wifi bssid aa:bb:cc:dd:ee:ff' or 'wifi bssid auto'.\n", arg);
+        console_printf("Invalid BSSID '%s'; use 'wifi bssid aa:bb:cc:dd:ee:ff' or 'wifi bssid auto'.\n", arg);
         return;
     }
     const esp_err_t save_err = save_wifi_bssid(bssid);
     if (save_err != ESP_OK) {
         std::memset(&cfg, 0, sizeof(cfg));
-        std::printf("Could not save BSSID to NVS: %s\n", esp_err_to_name(save_err));
+        console_printf("Could not save BSSID to NVS: %s\n", esp_err_to_name(save_err));
         return;
     }
     cfg.sta.bssid_set = true;
@@ -1794,11 +1862,11 @@ static void set_wifi_bssid_cmd(const char *arg)
     const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
     std::memset(&cfg, 0, sizeof(cfg));
     if (err != ESP_OK) {
-        std::printf("BSSID saved to NVS, but live update failed: %s (reboot to apply).\n", esp_err_to_name(err));
+        console_printf("BSSID saved to NVS, but live update failed: %s (reboot to apply).\n", esp_err_to_name(err));
         return;
     }
-    std::printf("Wi-Fi BSSID pinned to %02x:%02x:%02x:%02x:%02x:%02x (saved); reconnecting...\n",
-                bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+    console_printf("Wi-Fi BSSID pinned to %02x:%02x:%02x:%02x:%02x:%02x (saved); reconnecting...\n",
+                   bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
     esp_wifi_disconnect();
     esp_wifi_connect();
 }
@@ -1807,33 +1875,33 @@ static void print_wifi_status()
 {
     wifi_ap_record_t ap = {};
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        std::printf("Wi-Fi SSID: %s; BSSID: %02x:%02x:%02x:%02x:%02x:%02x (%s); ch: %u; RSSI: %d dBm.\n",
-                    reinterpret_cast<const char *>(ap.ssid),
-                    ap.bssid[0], ap.bssid[1], ap.bssid[2],
-                    ap.bssid[3], ap.bssid[4], ap.bssid[5],
-                    wifi_bssid_pinned.load() ? "pinned" : "auto",
-                    ap.primary, ap.rssi);
+        console_printf("Wi-Fi SSID: %s; BSSID: %02x:%02x:%02x:%02x:%02x:%02x (%s); ch: %u; RSSI: %d dBm.\n",
+                       reinterpret_cast<const char *>(ap.ssid),
+                       ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                       ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                       wifi_bssid_pinned.load() ? "pinned" : "auto",
+                       ap.primary, ap.rssi);
     } else {
-        std::printf("Wi-Fi: not associated (%s).\n",
-                    wifi_bssid_pinned.load() ? "BSSID pinned" : "BSSID auto");
+        console_printf("Wi-Fi: not associated (%s).\n",
+                       wifi_bssid_pinned.load() ? "BSSID pinned" : "BSSID auto");
     }
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     esp_netif_ip_info_t info = {};
     if (netif && esp_netif_get_ip_info(netif, &info) == ESP_OK && info.ip.addr != 0) {
-        std::printf("IP (%s): " IPSTR " mask " IPSTR " gw " IPSTR ".\n",
-                    wifi_static_ip_enabled.load() ? "static" : "DHCP",
-                    IP2STR(&info.ip), IP2STR(&info.netmask), IP2STR(&info.gw));
+        console_printf("IP (%s): " IPSTR " mask " IPSTR " gw " IPSTR ".\n",
+                       wifi_static_ip_enabled.load() ? "static" : "DHCP",
+                       IP2STR(&info.ip), IP2STR(&info.netmask), IP2STR(&info.gw));
     } else {
-        std::printf("IP (%s): none.\n", wifi_static_ip_enabled.load() ? "static" : "DHCP");
+        console_printf("IP (%s): none.\n", wifi_static_ip_enabled.load() ? "static" : "DHCP");
     }
     int8_t qdbm = 0;
     if (esp_wifi_get_max_tx_power(&qdbm) == ESP_OK) {
-        std::printf("Wi-Fi max TX power: %d.%02d dBm (%s; raw=%d quarter-dBm; PHY cap=%d dBm).\n",
-                    qdbm / 4, (qdbm % 4) * 25,
-                    wifi_tx_power_auto.load() ? "auto" : "manual, saved",
-                    qdbm, CONFIG_ESP_PHY_MAX_WIFI_TX_POWER);
+        console_printf("Wi-Fi max TX power: %d.%02d dBm (%s; raw=%d quarter-dBm; PHY cap=%d dBm).\n",
+                       qdbm / 4, (qdbm % 4) * 25,
+                       wifi_tx_power_auto.load() ? "auto" : "manual, saved",
+                       qdbm, CONFIG_ESP_PHY_MAX_WIFI_TX_POWER);
     }
-    std::printf("Note: ESP32-S3 has no software Wi-Fi RX attenuation control (internal AGC only).\n");
+    console_printf("Note: ESP32-S3 has no software Wi-Fi RX attenuation control (internal AGC only).\n");
 }
 
 static void set_wifi_tx_power_cmd(const char *arg)
@@ -1854,19 +1922,19 @@ static void set_wifi_tx_power_cmd(const char *arg)
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Could not reset Wi-Fi TX power to 20 dBm: %s", esp_err_to_name(err));
         }
-        std::printf("Wi-Fi TX power set to auto (starting at 20.00 dBm; steps 20->14->11->8 dBm on close-range stalls).\n");
+        console_printf("Wi-Fi TX power set to auto (starting at 20.00 dBm; steps 20->14->11->8 dBm on close-range stalls).\n");
         return;
     }
     char *end = nullptr;
     const long dbm = std::strtol(arg, &end, 10);
     if (end == arg || *end != '\0' || dbm < 2 || dbm > 20) {
-        ESP_LOGE(TAG, "Invalid TX power; use wifi txpower <2-20|auto>");
+        console_printf("Invalid TX power; use 'wifi txpower <2-20|auto>'.\n");
         return;
     }
     const int8_t requested = static_cast<int8_t>(dbm * 4);
     const esp_err_t err = esp_wifi_set_max_tx_power(requested);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to set Wi-Fi TX power: %s", esp_err_to_name(err));
+        console_printf("Failed to set Wi-Fi TX power: %s\n", esp_err_to_name(err));
         return;
     }
     wifi_tx_power_auto.store(false);
@@ -1876,27 +1944,27 @@ static void set_wifi_tx_power_cmd(const char *arg)
     if (save_err != ESP_OK) {
         ESP_LOGW(TAG, "Wi-Fi TX power applied but not saved to NVS: %s", esp_err_to_name(save_err));
     }
-    std::printf("Wi-Fi max TX power set to %d.%02d dBm (manual, saved; requested %ld dBm).\n",
-                actual / 4, (actual % 4) * 25, dbm);
+    console_printf("Wi-Fi max TX power set to %d.%02d dBm (manual, saved; requested %ld dBm).\n",
+                   actual / 4, (actual % 4) * 25, dbm);
 }
 
 static void print_audio_state(const AudioLevelState &state)
 {
-    std::printf("RX software: %u%%. TX USB: %s; ready: %s; controls: %s.\n",
-                state.rx_percent,
-                state.tx_connected ? "connected" : "disconnected",
-                state.tx_ready ? "true" : "false",
-                state.tx_controls_available ? "available" : "unavailable");
+    console_printf("RX software: %u%%. TX USB: %s; ready: %s; controls: %s.\n",
+                   state.rx_percent,
+                   state.tx_connected ? "connected" : "disconnected",
+                   state.tx_ready ? "true" : "false",
+                   state.tx_controls_available ? "available" : "unavailable");
     if (state.tx_connected && state.tx_controls_available) {
-        std::printf("TX last verified: %.4f dB, mute=%s; range %.4f..%.4f dB, step %.4f dB.\n",
-                    state.tx_db / 256.0, state.tx_muted ? "true" : "false",
-                    state.tx_min / 256.0, state.tx_max / 256.0,
-                    state.tx_res / 256.0);
+        console_printf("TX last verified: %.4f dB, mute=%s; range %.4f..%.4f dB, step %.4f dB.\n",
+                       state.tx_db / 256.0, state.tx_muted ? "true" : "false",
+                       state.tx_min / 256.0, state.tx_max / 256.0,
+                       state.tx_res / 256.0);
         if (state.tx_percent >= 0) {
-            std::printf("TX requested/saved: %d%% (not a measured percentage).\n",
-                        state.tx_percent);
+            console_printf("TX requested/saved: %d%% (not a measured percentage).\n",
+                           state.tx_percent);
         } else {
-            std::printf("TX hardware unchanged; no saved level request.\n");
+            console_printf("TX hardware unchanged; no saved level request.\n");
         }
     }
 }
@@ -1904,12 +1972,12 @@ static void print_audio_state(const AudioLevelState &state)
 static void print_full_status(SemaphoreHandle_t done)
 {
     const uint64_t uptime_s = static_cast<uint64_t>(esp_timer_get_time() / 1000000);
-    std::printf("\n--- DigiBridge Status ---\n");
-    std::printf("Board: %s; uptime: %" PRIu64 " s; heap: %" PRIu32 " (largest %" PRIu32 "); log: %s.\n",
-                digibridge::kBoardName, uptime_s,
-                esp_get_free_heap_size(),
-                static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
-                log_preset_name(current_log_preset));
+    console_printf("--- DigiBridge Status ---\n");
+    console_printf("Board: %s; uptime: %" PRIu64 " s; heap: %" PRIu32 " (largest %" PRIu32 "); log: %s.\n",
+                   digibridge::kBoardName, uptime_s,
+                   esp_get_free_heap_size(),
+                   static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
+                   log_preset_name(current_log_preset));
     print_wifi_status();
     print_tci_status();
     LastTciInterval snap = {};
@@ -1917,36 +1985,36 @@ static void print_full_status(SemaphoreHandle_t done)
     snap = last_tci_interval;
     portEXIT_CRITICAL(&last_interval_mux);
     if (snap.valid) {
-        std::printf("Last TCI interval: captured=%" PRIu32 " sent=%" PRIu32
-                    " dropped=%" PRIu32 " frames (total drops=%" PRIu32 " pkts); "
-                    "send avg=%" PRIu32 " max=%" PRIu32 " ms; queue max=%" PRIu32
-                    " ms; muted=%" PRIu32 " frames.\n",
-                    snap.captured, snap.sent, snap.dropped, audio_drops.load(),
-                    snap.avg_send_ms, snap.max_send_ms, snap.max_queue_ms, snap.muted);
+        console_printf("Last TCI interval: captured=%" PRIu32 " sent=%" PRIu32
+                       " dropped=%" PRIu32 " frames (total drops=%" PRIu32 " pkts); "
+                       "send avg=%" PRIu32 " max=%" PRIu32 " ms; queue max=%" PRIu32
+                       " ms; muted=%" PRIu32 " frames.\n",
+                       snap.captured, snap.sent, snap.dropped, audio_drops.load(),
+                       snap.avg_send_ms, snap.max_send_ms, snap.max_queue_ms, snap.muted);
     } else {
-        std::printf("Last TCI interval: none yet.\n");
+        console_printf("Last TCI interval: none yet.\n");
     }
     AudioLevelRequest req = {};
     req.command.action = AudioLevelAction::Status;
     req.done = done;
     const auto handle = server.load();
-    if (handle && httpd_queue_work(handle, audio_level_work, &req) == ESP_OK) {
+    if (handle && done && httpd_queue_work(handle, audio_level_work, &req) == ESP_OK) {
         xSemaphoreTake(done, portMAX_DELAY);
         if (req.result == ESP_OK) {
             print_audio_state(req.state);
         } else {
-            std::printf("Audio status unavailable: %s.\n", esp_err_to_name(req.result));
+            console_printf("Audio status unavailable: %s.\n", esp_err_to_name(req.result));
         }
     } else {
-        std::printf("Audio status unavailable: TCI server not running.\n");
+        console_printf("Audio status unavailable: TCI server not running.\n");
     }
-    std::printf("-------------------------\n\n");
+    console_printf("-------------------------\n");
 }
 
 static void print_console_help()
 {
-    std::printf(
-        "\n--- DigiBridge Console Help ---\n"
+    console_printf(
+        "--- DigiBridge Console Help ---\n"
         "  help | ?                    Show this help menu\n"
         "  status                      Show rolled-up system, Wi-Fi, TCI, and audio status\n"
         "  log [off|error|warn|tci|info]\n"
@@ -1964,7 +2032,11 @@ static void print_console_help()
         "  audio                       Show RX software level and TX USB codec state\n"
         "  audio rx <0-100>            Set/save RX software attenuation (0 mute, 100 full)\n"
         "  audio tx <0-100>            Set/save TX USB codec volume (0 mute, 1-100 range)\n"
-        "Tip: run 'log off' or 'log error' to keep menus from scrolling off screen.\n\n",
+        "  web                         Show Web UI login status\n"
+        "  web auth                    Set or reset Web UI username/password (USB serial only)\n"
+        "  web clear                   Lock Web UI by clearing saved login (USB serial only)\n"
+        "  reboot                      Stop TX and restart DigiBridge\n"
+        "Tip: run 'log off' or 'log error' to keep menus from scrolling off screen.\n",
         log_preset_name(current_log_preset));
 }
 
@@ -1974,8 +2046,8 @@ static void handle_log_cmd(const char *arg)
         ++arg;
     }
     if (*arg == '\0') {
-        std::printf("Log level: %s (options: off | error | warn | tci | info).\n",
-                    log_preset_name(current_log_preset));
+        console_printf("Log level: %s (options: off | error | warn | tci | info).\n",
+                       log_preset_name(current_log_preset));
         return;
     }
     if (std::strcmp(arg, "off") == 0) {
@@ -1989,118 +2061,232 @@ static void handle_log_cmd(const char *arg)
     } else if (std::strcmp(arg, "info") == 0) {
         apply_log_preset(LogPreset::Info);
     } else {
-        std::printf("Invalid log level '%s'. Use: log [off|error|warn|tci|info]\n", arg);
+        console_printf("Invalid log level '%s'. Use: log [off|error|warn|tci|info]\n", arg);
         return;
     }
-    std::printf("Log level set to %s.\n", log_preset_name(current_log_preset));
+    console_printf("Log level set to %s.\n", log_preset_name(current_log_preset));
+}
+
+static void prompt_web_auth_serial()
+{
+    esp_log_level_set("*", ESP_LOG_NONE);
+    char user[33] = {};
+    char pass1[64] = {};
+    char pass2[64] = {};
+    std::printf("\nWeb UI username (1-32 chars, no ':'): ");
+    std::fflush(stdout);
+    const bool u_ok = read_line(user, sizeof(user), true);
+    std::printf("Web UI password (not echoed; 6-63 chars): ");
+    std::fflush(stdout);
+    const bool p1_ok = read_line(pass1, sizeof(pass1), false);
+    std::printf("\nConfirm Web UI password (not echoed): ");
+    std::fflush(stdout);
+    const bool p2_ok = read_line(pass2, sizeof(pass2), false);
+    std::printf("\n");
+    apply_log_preset(current_log_preset);
+
+    if (!u_ok || !p1_ok || !p2_ok) {
+        std::printf("Invalid input; Web UI credentials unchanged.\n");
+    } else if (std::strcmp(pass1, pass2) != 0) {
+        std::printf("Passwords did not match; Web UI credentials unchanged.\n");
+    } else {
+        const esp_err_t err = web_ui_set_auth(user, pass1);
+        if (err == ESP_OK) {
+            std::printf("Web UI credentials saved for user '%s' (salted hash in NVS).\n", user);
+        } else {
+            std::printf("Invalid username/password (user 1-32 chars without ':', password 6-63 chars) or NVS error: %s\n",
+                        esp_err_to_name(err));
+        }
+    }
+    std::memset(pass1, 0, sizeof(pass1));
+    std::memset(pass2, 0, sizeof(pass2));
+}
+
+static void execute_console_command(const char *raw_command, SemaphoreHandle_t done)
+{
+    const bool from_web = (active_console_sink != nullptr);
+    char buf[96] = {};
+    std::snprintf(buf, sizeof(buf), "%s", raw_command ? raw_command : "");
+    char *command = buf;
+    while (*command == ' ' || *command == '\t' || *command == '\r' || *command == '\n') {
+        ++command;
+    }
+    size_t length = std::strlen(command);
+    while (length && (command[length - 1] == ' ' || command[length - 1] == '\t' ||
+                      command[length - 1] == '\r' || command[length - 1] == '\n')) {
+        command[--length] = '\0';
+    }
+    if (length == 0) {
+        return;
+    }
+    if (std::strcmp(command, "help") == 0 || std::strcmp(command, "?") == 0) {
+        print_console_help();
+        return;
+    }
+    if (std::strcmp(command, "status") == 0) {
+        print_full_status(done);
+        return;
+    }
+    if (std::strcmp(command, "reboot") == 0) {
+        console_printf("Rebooting DigiBridge...\n");
+        schedule_reboot();
+        return;
+    }
+    if (std::strcmp(command, "web") == 0) {
+        char web_user[33] = {};
+        if (web_ui_auth_username(web_user, sizeof(web_user))) {
+            console_printf("Web UI login: configured (user: %s); set/reset via USB serial 'web auth'.\n", web_user);
+        } else {
+            console_printf("Web UI login: NOT configured (Web UI locked; run 'web auth' on USB serial console).\n");
+        }
+        return;
+    }
+    if (std::strcmp(command, "web auth") == 0) {
+        if (from_web) {
+            console_printf("Refused: 'web auth' is only allowed on the USB serial console.\n");
+            return;
+        }
+        prompt_web_auth_serial();
+        return;
+    }
+    if (std::strcmp(command, "web clear") == 0) {
+        if (from_web) {
+            console_printf("Refused: 'web clear' is only allowed on the USB serial console.\n");
+            return;
+        }
+        const esp_err_t err = web_ui_clear_auth();
+        if (err == ESP_OK) {
+            console_printf("Web UI credentials cleared; Web UI is now locked until 'web auth' is run.\n");
+        } else {
+            console_printf("Cannot clear Web UI credentials: %s\n", esp_err_to_name(err));
+        }
+        return;
+    }
+    if (std::strcmp(command, "log") == 0) {
+        handle_log_cmd("");
+        return;
+    }
+    if (std::strncmp(command, "log ", 4) == 0) {
+        handle_log_cmd(command + 4);
+        return;
+    }
+    if (std::strcmp(command, "tci") == 0) {
+        print_tci_status();
+        return;
+    }
+    if (std::strncmp(command, "tci port ", 9) == 0) {
+        set_tci_port_cmd(command + 9);
+        return;
+    }
+    if (std::strcmp(command, "tci disconnect") == 0) {
+        disconnect_tci_client();
+        return;
+    }
+    if (std::strcmp(command, "wifi") == 0) {
+        print_wifi_status();
+        return;
+    }
+    if (std::strncmp(command, "wifi ip ", 8) == 0) {
+        set_wifi_ip_cmd(command + 8);
+        return;
+    }
+    if (std::strncmp(command, "wifi bssid ", 11) == 0) {
+        set_wifi_bssid_cmd(command + 11);
+        return;
+    }
+    if (std::strncmp(command, "wifi txpower ", 13) == 0) {
+        set_wifi_tx_power_cmd(command + 13);
+        return;
+    }
+    if (std::strcmp(command, "wifi clear") == 0) {
+        const esp_err_t clear_err = clear_wifi_credentials();
+        if (clear_err == ESP_OK) {
+            console_printf("Saved Wi-Fi credentials cleared from NVS; reboot to enter new SSID/password.\n");
+        } else {
+            console_printf("Cannot clear Wi-Fi credentials: %s\n", esp_err_to_name(clear_err));
+        }
+        return;
+    }
+    AudioLevelRequest request = {};
+    request.done = done;
+    if (!parse_audio_level_command(command, request.command)) {
+        console_printf("Unknown command '%s'; type 'help' for commands.\n", command);
+        return;
+    }
+    if (request.command.action == AudioLevelAction::Help) {
+        print_console_help();
+        return;
+    }
+    const auto handle = server.load();
+    if (!handle || !done) {
+        console_printf("Audio command unavailable: TCI server not running.\n");
+        return;
+    }
+    esp_err_t err = httpd_queue_work(handle, audio_level_work, &request);
+    if (err != ESP_OK) {
+        console_printf("Cannot queue audio command: %s\n", esp_err_to_name(err));
+        return;
+    }
+    xSemaphoreTake(done, portMAX_DELAY);
+    if (request.result != ESP_OK) {
+        console_printf("Audio command failed: %s; check logs before retrying.\n",
+                       esp_err_to_name(request.result));
+        return;
+    }
+    if (request.command.action == AudioLevelAction::Rx ||
+        request.command.action == AudioLevelAction::Tx) {
+        console_printf("Audio level applied and saved.\n");
+    }
+    print_audio_state(request.state);
+}
+
+void tci_console_exec(const char *command, char *reply, size_t reply_size)
+{
+    if (!reply || reply_size == 0) {
+        return;
+    }
+    reply[0] = '\0';
+    if (!console_exec_mux || !console_done_sem) {
+        std::snprintf(reply, reply_size, "Console not initialized yet.\n");
+        return;
+    }
+    if (xSemaphoreTake(console_exec_mux, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        std::snprintf(reply, reply_size, "Console busy; try again.\n");
+        return;
+    }
+    ConsoleSink sink{reply, reply_size, 0};
+    active_console_sink = &sink;
+    execute_console_command(command, console_done_sem);
+    active_console_sink = nullptr;
+    xSemaphoreGive(console_exec_mux);
 }
 
 static void audio_console()
 {
     std::printf("Console ready. Type 'help' for commands (use 'log off' to pause log scrolling).\n");
-    SemaphoreHandle_t done = xSemaphoreCreateBinary();
-    if (!done) {
-        ESP_LOGE(TAG, "Cannot create audio console completion semaphore");
+    if (!console_exec_mux || !console_done_sem) {
+        ESP_LOGE(TAG, "Console synchronization primitives not initialized");
         return;
     }
     for (;;) {
         char line[96];
-        AudioLevelRequest request = {};
-        request.done = done;
         std::printf("> ");
         std::fflush(stdout);
         if (!read_line(line, sizeof(line))) {
             std::printf("Invalid console input; type 'help' for commands.\n");
             continue;
         }
-        char *command = line;
-        while (*command == ' ') {
-            ++command;
-        }
-        size_t length = std::strlen(command);
-        while (length && command[length - 1] == ' ') {
-            command[--length] = '\0';
-        }
-        if (length == 0) {
-            continue;
-        }
-        if (std::strcmp(command, "help") == 0 || std::strcmp(command, "?") == 0) {
-            print_console_help();
-            continue;
-        }
-        if (std::strcmp(command, "status") == 0) {
-            print_full_status(done);
-            continue;
-        }
-        if (std::strcmp(command, "log") == 0) {
-            handle_log_cmd("");
-            continue;
-        }
-        if (std::strncmp(command, "log ", 4) == 0) {
-            handle_log_cmd(command + 4);
-            continue;
-        }
-        if (std::strcmp(command, "tci") == 0) {
-            print_tci_status();
-            continue;
-        }
-        if (std::strncmp(command, "tci port ", 9) == 0) {
-            set_tci_port_cmd(command + 9);
-            continue;
-        }
-        if (std::strcmp(command, "tci disconnect") == 0) {
-            disconnect_tci_client();
-            continue;
-        }
-        if (std::strcmp(command, "wifi") == 0) {
-            print_wifi_status();
-            continue;
-        }
-        if (std::strncmp(command, "wifi ip ", 8) == 0) {
-            set_wifi_ip_cmd(command + 8);
-            continue;
-        }
-        if (std::strncmp(command, "wifi bssid ", 11) == 0) {
-            set_wifi_bssid_cmd(command + 11);
-            continue;
-        }
-        if (std::strncmp(command, "wifi txpower ", 13) == 0) {
-            set_wifi_tx_power_cmd(command + 13);
-            continue;
-        }
-        if (std::strcmp(command, "wifi clear") == 0) {
-            const esp_err_t clear_err = clear_wifi_credentials();
-            if (clear_err == ESP_OK) {
-                std::printf("Saved Wi-Fi credentials cleared from NVS; reboot to enter new SSID/password.\n");
-            } else {
-                std::printf("Cannot clear Wi-Fi credentials: %s\n", esp_err_to_name(clear_err));
-            }
-            continue;
-        }
-        if (!parse_audio_level_command(command, request.command)) {
-            std::printf("Unknown command '%s'; type 'help' for commands.\n", command);
-            continue;
-        }
-        if (request.command.action == AudioLevelAction::Help) {
-            print_console_help();
-            continue;
-        }
-        esp_err_t err = httpd_queue_work(server.load(), audio_level_work, &request);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Cannot queue audio command: %s", esp_err_to_name(err));
-            continue;
-        }
-        xSemaphoreTake(done, portMAX_DELAY);
-        if (request.result != ESP_OK) {
-            ESP_LOGE(TAG, "Audio command failed: %s; check logs before retrying",
-                     esp_err_to_name(request.result));
-            continue;
-        }
-        if (request.command.action == AudioLevelAction::Rx ||
-            request.command.action == AudioLevelAction::Tx) {
-            std::printf("Audio level applied and saved.\n");
-        }
-        print_audio_state(request.state);
+        xSemaphoreTake(console_exec_mux, portMAX_DELAY);
+        active_console_sink = nullptr;
+        execute_console_command(line, console_done_sem);
+        xSemaphoreGive(console_exec_mux);
+    }
+}
+#else
+void tci_console_exec(const char *, char *reply, size_t reply_size)
+{
+    if (reply && reply_size > 0) {
+        std::snprintf(reply, reply_size, "Console commands require CONFIG_DIGIBRIDGE_TCI_TX_AUDIO.\n");
     }
 }
 #endif
@@ -2142,6 +2328,10 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         const auto *event = static_cast<ip_event_got_ip_t *>(data);
         ESP_LOGI(TAG, "TCI endpoint ws://" IPSTR ":%u/",
                  IP2STR(&event->ip_info.ip), tci_server_port.load());
+#if CONFIG_DIGIBRIDGE_WEB_UI
+        ESP_LOGI(TAG, "Web UI http://" IPSTR ":%u/ (trusted LAN only)",
+                 IP2STR(&event->ip_info.ip), static_cast<unsigned>(CONFIG_DIGIBRIDGE_WEB_PORT));
+#endif
         int8_t tx_power = 0;
         const esp_err_t power_err = esp_wifi_get_max_tx_power(&tx_power);
         if (power_err == ESP_OK) {
@@ -2280,12 +2470,21 @@ static void network_task(void *)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     std::memset(&config, 0, sizeof(config));
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    console_exec_mux = xSemaphoreCreateMutex();
+    console_done_sem = xSemaphoreCreateBinary();
+#endif
     const esp_err_t server_err = start_server();
     if (server_err != ESP_OK) {
         ESP_LOGE(TAG, "TCI server startup failed: %s", esp_err_to_name(server_err));
         vTaskDelete(nullptr);
         return;
     }
+#if CONFIG_DIGIBRIDGE_WEB_UI
+    if (start_web_ui() != ESP_OK) {
+        ESP_LOGW(TAG, "Continuing without web UI");
+    }
+#endif
     wifi_auto_reconnect.store(true);
     ESP_ERROR_CHECK(esp_wifi_start());
     int8_t saved_qdbm = 0;

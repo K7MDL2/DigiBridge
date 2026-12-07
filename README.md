@@ -28,7 +28,7 @@ I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mob
   - Wi-Fi SSID and password saved on first boot and restored automatically (with a 15-second boot fallback prompt if connection fails).
   - Software RX attenuation and USB codec TX volume saved and restored across reboots.
   - Automatic Wi-Fi TX power backoff (`20 -> 14 -> 11 -> 8 dBm`) on close-range/power-rail stalls, saving the settled level to NVS while stepping back up if RSSI drops (`<= -70 dBm`).
-- **Interactive Serial Console**: Built-in `help`, `status` rollup, `log` level control (`off`, `error`, `warn`, `tci`, `info`), `tci` / `tci disconnect`, `wifi`, and `audio` commands.
+- **Interactive Serial Console & LAN Web UI**: Built-in `help`, `status` rollup, `log` level control (`off`, `error`, `warn`, `tci`, `info`), `tci`, `wifi`, `audio`, and `reboot` commands — accessible over USB serial or via a lightweight HTTP status/configuration web page (`http://<ip>/`) so the board can be operated and configured without a USB serial console attached.
 
 > **Security & RF Safety Notice**
 >
@@ -151,6 +151,17 @@ Once booted, the console displays a `>` prompt. Run `log off` or `log error` if 
 | `audio` | Show RX software attenuation and TX USB codec state (dB, mute, range). |
 | `audio rx <0-100>` | Set and save software RX attenuation (`0` = mute, `100` = unity). |
 | `audio tx <0-100>` | Set and save USB codec TX volume (`0` = mute, `1-100` = quantized codec dB range). Must be run while TX is idle. |
+| `web` | Show Web UI login status (configured username or locked). |
+| `web auth` | **USB serial console only.** Set initial Web UI username/password or reset password (stored as a salted SHA-256 hash in NVS). |
+| `web clear` | **USB serial console only.** Erase Web UI login credentials and lock the web server. |
+| `reboot` | Safely stop TX and restart DigiBridge. |
+
+### LAN Web UI (`http://<ip>/`)
+
+When `CONFIG_DIGIBRIDGE_WEB_UI` is enabled (on by default in `DigiBridge -> Enable LAN web status and config UI`, port `80`), DigiBridge runs a lightweight, lower-priority HTTP server separate from the TCI WebSocket server (`50001`).
+
+- **Initial login setup (USB serial console only)**: The web UI is **locked (`403 Forbidden`)** until you run `web auth` on the USB serial console to set a username and password. Both initial setup and password resets are restricted strictly to the USB serial console (`web auth` and `web clear` are refused over HTTP).
+- Once configured, open `http://<device-ip>/` in a browser on your LAN and sign in with your username and password (HTTP Basic Auth) to view live auto-refreshing status, adjust audio/Wi-Fi/TCI settings, or run console commands without a USB serial cable attached.
 
 ---
 

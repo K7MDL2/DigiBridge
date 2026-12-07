@@ -21,5 +21,6 @@ void tci_tx_audio_consumed(uint32_t frames, uint32_t epoch);
 void tci_stop_tx();
 void tci_tx_watchdog();
 void tci_audio_status();
+void tci_console_exec(const char *command, char *reply, size_t reply_size);
 esp_err_t cat_queue_control(const CatControl &control, uint32_t session);
 void cat_cancel_tx();

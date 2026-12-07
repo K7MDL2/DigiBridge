@@ -68,6 +68,24 @@ config DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
         continues, but network RX audio pauses during TCI-source transmit
         and resumes on unkey. CAT-only PTT does not pause network audio.
 
+config DIGIBRIDGE_WEB_UI
+    bool "Enable LAN web status and config UI"
+    depends on DIGIBRIDGE_TCI_RX
+    default y
+    help
+        Run a lightweight HTTP status and configuration page on a separate
+        lower-priority server so DigiBridge can be monitored and configured
+        over the local network without a USB serial console attached.
+        Unauthenticated; use only on a trusted LAN.
+
+config DIGIBRIDGE_WEB_PORT
+    int "Web UI HTTP port"
+    depends on DIGIBRIDGE_WEB_UI
+    range 1 65535
+    default 80
+    help
+        TCP port for the LAN status and configuration web page.
+
 rsource "../diagnostics/Kconfig"
 
 endmenu
