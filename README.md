@@ -254,7 +254,7 @@ Once booted, the console displays a `>` prompt. Run `log off` or `log error` if 
 | `help` / `?` | Show all available console commands. |
 | `status` | Print a rolled-up snapshot of board, uptime, heap, log level, protocol, rig profile, Wi-Fi, TCI, Icom LAN, and audio RX/TX state. |
 | `log [off\|error\|warn\|tci\|info]` | Show or set background log output (`tci` shows `tci_rx` stats plus warnings/errors). |
-| `proto [tci\|icom\|both]` | Show or switch the active network protocol live and save to NVS (`icom-net`/`icomnet`/`icom-lan` accepted as aliases for `icom`). |
+| `proto [tci\|icom\|both]` | Show or switch the active network protocol live and save to NVS (default: `icom`; `icom-net`/`icomnet`/`icom-lan` accepted as aliases for `icom`). |
 | `rig [K3\|RigTBD]` | Show or switch the radio CAT profile live and save to NVS (independent of `proto`). |
 | `tci` | Show TCI server endpoint, connected client `IP:port`, streaming state, and K3 VFO A. |
 | `tci port <1-65535\|default>` | Set and save the TCI server port in NVS (`default` = `50001`) and restart the server live. |

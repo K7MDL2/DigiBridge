@@ -54,4 +54,4 @@ esptool --chip esp32s3 -p COM56 -b 460800 --before default-reset --after hard-re
 4. Once at the `>` prompt, run:
    - `icom auth` — change the default Icom LAN credentials (`digibridge` / `digibridge`).
    - `web auth` — set a username/password to unlock the LAN Web UI (`http://<ip>/`).
-   - `status` — verify IP address, protocol (`both`), rig (`K3`), and USB audio/CAT connection.
+   - `status` — verify IP address, protocol (`icom` by default; use `proto tci` or `proto both` to enable TCI), rig (`K3`), and USB audio/CAT connection.

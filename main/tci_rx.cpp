@@ -165,7 +165,13 @@ static constexpr const char *kWifiNvsProtoKey = "proto";
 static constexpr const char *kWifiNvsRigKey = "rig";
 static std::atomic<bool> wifi_static_ip_enabled{false};
 static std::atomic<bool> wifi_bssid_pinned{false};
-static std::atomic<uint8_t> active_protocol{static_cast<uint8_t>(ProtocolMode::Both)};
+static constexpr ProtocolMode kDefaultProtocolMode =
+#if CONFIG_DIGIBRIDGE_ICOM_LAN
+    ProtocolMode::Icom;
+#else
+    ProtocolMode::Tci;
+#endif
+static std::atomic<uint8_t> active_protocol{static_cast<uint8_t>(kDefaultProtocolMode)};
 static std::atomic<uint8_t> active_rig{static_cast<uint8_t>(RigType::K3)};
 
 RigType digibridge_rig_type()
@@ -2880,7 +2886,7 @@ static void network_task(void *)
     }
     ESP_ERROR_CHECK(nvs_err);
 
-    uint8_t saved_proto = static_cast<uint8_t>(ProtocolMode::Both);
+    uint8_t saved_proto = static_cast<uint8_t>(kDefaultProtocolMode);
     if (load_nvs_u8(kWifiNvsProtoKey, saved_proto) && saved_proto <= static_cast<uint8_t>(ProtocolMode::Icom)) {
         active_protocol.store(saved_proto);
     }
