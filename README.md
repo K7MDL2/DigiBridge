@@ -14,6 +14,8 @@ I have a related project https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge that is a
 
 I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mobile are products of [digirig.net](https://digirig.net/).
 
+I am not affiliated with, endorsed by, or sponsored by Icom Incorporated (or Elecraft, Inc.). Icom, IC-705, CI-V, and RS-BA1 are trademarks or registered trademarks of Icom Incorporated; Elecraft and K3 are trademarks of Elecraft, Inc. All product names remain the property of their respective owners. DigiBridge's network and CAT protocol implementations are clean-room implementations following published programming guides and open protocol specifications.
+
 ---
 
 ## Features
