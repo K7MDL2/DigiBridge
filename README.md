@@ -181,12 +181,12 @@ DigiBridge requires **no USB cables to your shack PC** — all CAT control and 4
    idf.py menuconfig
    ```
 
-   Normal user settings are under **DigiBridge** (**Target board**, TCI RX/TX audio, CAT frequency/mode control, CAT PTT, half-duplex RX mute). Retained bench tests and instrumentation are under **DigiBridge -> Diagnostics**.
+   Normal user settings are under **DigiBridge** (**Target board**, TCI RX/TX audio, Icom LAN server, CAT frequency/mode control, CAT PTT, half-duplex RX mute). Retained bench tests and instrumentation are under **DigiBridge -> Diagnostics**.
 
 ### Build with VS Code (ESP-IDF Extension)
 
-1. Open the repository folder in VS Code with ESP-IDF v6.1 configured.
-2. Optionally configure `.vscode/settings.json` for an isolated build profile:
+1. Open the repository folder in VS Code with ESP-IDF v6.1 configured (select `idf.port` for your board, e.g. `COM56`). Using the default `build/` directory and root `sdkconfig` works out of the box once `sdkconfig` is generated.
+2. *(Optional)* To keep an isolated build directory/profile (for example when switching between DevKitC-1 and USB-OTG), add these overrides to `.vscode/settings.json` (applied when generating a new `sdkconfig`; `CONFIG_DIGIBRIDGE_ICOM_LAN` is enabled by default):
 
    ```json
    {
@@ -220,6 +220,9 @@ DigiBridge requires **no USB cables to your shack PC** — all CAT control and 4
    ```
 
 3. On first boot, enter your Wi-Fi SSID and password when prompted (password is not echoed). Credentials are saved to NVS and restored automatically on future boots. If Wi-Fi fails to connect within 15 seconds on boot, the console automatically prompts for new credentials.
+4. Configure local credentials over the **USB serial console** (both are refused over HTTP and saved to NVS):
+   - **Icom LAN login**: Run `icom auth` to change the default `digibridge` / `digibridge` username and password (1–16 chars; password is not echoed).
+   - **LAN Web UI login**: Run `web auth` to set a username and password (stored as a salted SHA-256 hash) and unlock `http://<ip>/`.
 
 ---
 
