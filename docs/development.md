@@ -2606,17 +2606,9 @@ performed for this TODO.
 SDRoxide (`sdroxide-cat/src/civ.rs`) does not currently emit CI-V commands for
 RF Gain (`0x14 02`), Preamp (`0x16 02`), or Attenuator (`0x11`) on Icom LAN
 rigs. DigiBridge already translates all three to Elecraft K3 CAT (`RG`, `PA`,
-`RA`) in `main/icom_lan.cpp`; add or track upstream SDRoxide UI/CI-V support
-and test end-to-end once available.
-
-### TODO: Poll K3 `RG;PA;RA;` in DigiBridge for live front-panel sync
-
-`main/main.cpp` does not currently include `RG;`, `PA;`, or `RA;` in the 1 Hz
-Icom LAN K3 CAT poll string (to keep CAT traffic light), so initial CI-V reads
-before a client writes return cached defaults (`255`, `OFF`, `OFF`). Add
-`RG;PA;RA;` polling (e.g., on a slower cadence or alongside the 1 Hz poll) once
-clients read/display RF Gain, Preamp, and Attenuator so front-panel K3 changes
-stay in sync.
+`RA`) in `main/icom_lan.cpp` and polls `RG;PA;RA;` at 1 Hz in `main/main.cpp`;
+add or track upstream SDRoxide UI/CI-V support and test end-to-end once
+available.
 
 ## USB host diagnostic
 

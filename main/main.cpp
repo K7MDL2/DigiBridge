@@ -609,8 +609,12 @@ extern "C" void app_main()
                 if (!sequence[0] && now >= next_poll &&
                     !tci_tx_confirm_pending() && !icom_lan_tx_confirm_pending()) {
 #if CONFIG_DIGIBRIDGE_TCI_PTT
-                    if (icom_lan_client_active() && (poll_count & 1u) == 0) {
-                        std::strcpy(sequence, "FA;MD;DT;TQ;SQ;PC;SM;AN;AR;FT;");
+                    if (icom_lan_client_active()) {
+                        if ((poll_count & 1u) == 0) {
+                            std::strcpy(sequence, "FA;MD;DT;TQ;SQ;PC;SM;AN;AR;");
+                        } else {
+                            std::strcpy(sequence, "FA;MD;DT;TQ;SM;FT;RG;PA;RA;");
+                        }
                     } else {
                         std::strcpy(sequence, "FA;MD;DT;TQ;SM;");
                     }
