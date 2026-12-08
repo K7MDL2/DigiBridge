@@ -143,7 +143,26 @@ DigiBridge requires **no USB cables to your shack PC** — all CAT control and 4
 
 ## Quick Start
 
-### Prerequisites
+### Flash Prebuilt Firmware (No Build Tools Needed)
+
+Prebuilt **ESP32-S3-DevKitC-1** binaries (TCI v1.9 + Icom LAN + Elecraft K3 CAT + Web UI) are included in [firmware/esp32s3-devkitc1/](firmware/esp32s3-devkitc1/README.md):
+
+- **Browser (no install)**: Open [Espressif esptool-js](https://espressif.github.io/esptool-js/) in Chrome/Edge, connect to the board's **USB-UART** port, and flash `firmware/esp32s3-devkitc1/digibridge-devkitc1-merged.bin` at offset **`0x0`** (or `digibridge.bin` at **`0x10000`** to update an existing board without erasing NVS).
+- **Command line (`pip install esptool`)**:
+
+  ```bash
+  # First-time flash (all-in-one merged image)
+  esptool --chip esp32s3 -p COM56 -b 460800 write-flash --flash-mode dio --flash-freq 80m --flash-size 8MB 0x0 firmware/esp32s3-devkitc1/digibridge-devkitc1-merged.bin
+
+  # Firmware update only (preserves saved NVS Wi-Fi, audio, and auth settings)
+  esptool --chip esp32s3 -p COM56 -b 460800 write-flash --flash-mode dio --flash-freq 80m --flash-size 8MB 0x10000 firmware/esp32s3-devkitc1/digibridge.bin
+  ```
+
+  See [firmware/esp32s3-devkitc1/README.md](firmware/esp32s3-devkitc1/README.md) for full details and SHA-256 checksums. After flashing, open a **115200 8N1** serial terminal on the USB-UART port and follow **Steps 3–4** under **Flash & First Boot** below.
+
+---
+
+### Building from Source — Prerequisites
 
 - **ESP-IDF v6.1** (target: `esp32s3`)
 - VS Code with the Espressif ESP-IDF extension, or an ESP-IDF v6.1 shell (`idf.py`)
@@ -331,6 +350,7 @@ When a TCI client disconnects or resets (`errno=104`), DigiBridge unconditionall
 
 | Path | Description |
 | --- | --- |
+| [firmware/](firmware/esp32s3-devkitc1/README.md) | Prebuilt flashable binaries (`digibridge-devkitc1-merged.bin`, `digibridge.bin`, bootloader/partition images, `SHA256SUMS.txt`) and flashing instructions |
 | [main/](main) | Firmware source (`main.cpp`, `board_config.h`, `tci_rx.cpp`, `tci_control.h`, `icom_lan.h`, `icom_lan.cpp`, `web_ui.h`, `web_ui.cpp`, `audio_capture.cpp`, `Kconfig.projbuild`) |
 | [config/](config) | Board (`sdkconfig.devkitc1`, `sdkconfig.otg`) and application (`sdkconfig.tci-rx`, `sdkconfig.tci-control`, `sdkconfig.tci-tx`) overlays |
 | [diagnostics/](diagnostics/README.md) | Retained bench diagnostics, USB timing instrumentation, Kconfig (`DigiBridge -> Diagnostics`), offline unit tests, and host tools |
