@@ -2124,12 +2124,17 @@ static esp_err_t apply_live_wifi_config(wifi_config_t *cfg)
 {
     wifi_auto_reconnect.store(false);
     (void)esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(100));
-    const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, cfg);
-    wifi_auto_reconnect.store(true);
-    if (err == ESP_OK) {
-        (void)esp_wifi_connect();
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        err = esp_wifi_set_config(WIFI_IF_STA, cfg);
+        if (err == ESP_OK) {
+            break;
+        }
     }
+    wifi_auto_reconnect.store(true);
+    // Always reconnect even if set_config failed so Wi-Fi is never left stranded disconnected.
+    (void)esp_wifi_connect();
     return err;
 }
 
@@ -2145,9 +2150,15 @@ static void set_wifi_bssid_cmd(const char *arg)
     }
     if (std::strcmp(arg, "auto") == 0) {
         (void)clear_nvs_key(kWifiNvsBssidKey);
+        const bool was_pinned = cfg.sta.bssid_set || wifi_bssid_pinned.load();
         cfg.sta.bssid_set = false;
         std::memset(cfg.sta.bssid, 0, sizeof(cfg.sta.bssid));
         wifi_bssid_pinned.store(false);
+        if (!was_pinned) {
+            std::memset(&cfg, 0, sizeof(cfg));
+            console_printf("Wi-Fi BSSID is already set to auto.\n");
+            return;
+        }
         const esp_err_t err = apply_live_wifi_config(&cfg);
         std::memset(&cfg, 0, sizeof(cfg));
         if (err != ESP_OK) {
@@ -2168,6 +2179,13 @@ static void set_wifi_bssid_cmd(const char *arg)
     if (save_err != ESP_OK) {
         std::memset(&cfg, 0, sizeof(cfg));
         console_printf("Could not save BSSID to NVS: %s\n", esp_err_to_name(save_err));
+        return;
+    }
+    if (cfg.sta.bssid_set && std::memcmp(cfg.sta.bssid, bssid, 6) == 0) {
+        wifi_bssid_pinned.store(true);
+        std::memset(&cfg, 0, sizeof(cfg));
+        console_printf("Wi-Fi BSSID already pinned to %02x:%02x:%02x:%02x:%02x:%02x (saved).\n",
+                       bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
         return;
     }
     cfg.sta.bssid_set = true;
