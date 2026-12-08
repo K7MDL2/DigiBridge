@@ -104,6 +104,43 @@ I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mob
 
 ---
 
+## Pure-Network Client Connection Scenarios
+
+DigiBridge requires **no USB cables to your shack PC** — all CAT control and 48 kHz RX/TX audio run over your LAN. Choose the topology that matches your software:
+
+### 1. SDRoxide over Icom LAN UDP *(Recommended — Verified On-Air)*
+- **DigiBridge**: `proto icom` or `proto both` (UDP `50001`/`50002`/`50003`, emulated IC-705 `0xA4`, default login `digibridge`/`digibridge` — change via USB serial `icom auth`).
+- **SDRoxide**: Add an **Icom LAN (IC-705)** radio pointing to `<digibridge-ip>:50001`, set audio mode to **AF — the radio demodulates** (`48 kHz` mono LPCM = `768 kbps`, 4× lighter than TCI).
+- **Best for**: Lowest Wi-Fi bandwidth and full K3 CAT controls (`ANT1/2`, `RX ANT`, `Squelch`, `Drive`, `S-meter`, `RIT`, `TUNE`, `PTT`).
+
+### 2. SDRoxide over TCI v1.9 *(Verified On-Air)*
+- **DigiBridge**: `proto tci` or `proto both` (WebSocket TCP `ws://<digibridge-ip>:50001/`).
+- **SDRoxide**: Add a **TCI** radio pointing to `<digibridge-ip>:50001`.
+- **Best for**: Direct TCI compatibility (48 kHz stereo `float32` audio + VFO/mode/DATA/PTT).
+
+### 3. WSJT-X Improved / JTDX via SDRoxide Built-in TCI Server *(Zero Virtual Cables — Verified On-Air)*
+- **Path**: `WSJT-X Improved (TCI)` → `SDRoxide (127.0.0.1:50001)` → `Icom LAN UDP` → `DigiBridge` → `K3`.
+- **SDRoxide**: Connect to DigiBridge over **Icom LAN**, then enable **Settings → Servers → Built-in TCI server** (`127.0.0.1:50001`, **Allow clients to transmit**).
+- **WSJT-X Improved / JTDX**: Set **Rig** = `TCI Client`, **Network Server** = `127.0.0.1:50001`, **PTT Method** = `CAT` (or `TCI`), **Split** = `Fake It`, and **Audio Input/Output** = `TCI Audio`.
+- **Best for**: Running digital modes alongside SDRoxide's full radio UI with zero virtual audio cables and lightweight UDP over Wi-Fi. *(Verified with on-air 40 m FT8 QSOs.)*
+
+### 4. WSJT-X Improved / JTDX Direct to DigiBridge via TCI
+- **Path**: `WSJT-X Improved (TCI)` → `DigiBridge (<digibridge-ip>:50001)` → `K3`.
+- **DigiBridge**: `proto tci` or `proto both`.
+- **WSJT-X Improved / JTDX**: Same `TCI Client` + `TCI Audio` settings, pointed directly at `<digibridge-ip>:50001` (no SDRoxide needed).
+
+### 5. Standard WSJT-X / fldigi / Hamlib Apps via SDRoxide `rigctld` + Virtual Audio
+- **Path**: `WSJT-X (Hamlib NET rigctl)` → `SDRoxide (127.0.0.1:4532)` → `Icom LAN UDP` → `DigiBridge` → `K3`.
+- **SDRoxide**: Enable **Settings → Servers → Hamlib rigctld server** (`127.0.0.1:4532`, **Allow clients to transmit**).
+- **WSJT-X**: Set **Rig** = `Hamlib NET rigctl`, **Network Server** = `127.0.0.1:4532`, **PTT Method** = `CAT`, and route RX/TX audio through 48 kHz virtual audio cables (e.g., VB-Audio Cable A/B).
+- *(Note: DigiBridge does not speak Hamlib `rigctld` directly — pointing Hamlib straight at `<digibridge-ip>:50001` will not work.)*
+
+### 6. wfview / Icom RS-BA1 over Icom LAN UDP *(Expected Compatible — Untested)*
+- DigiBridge implements the standard Icom LAN (RS-BA1) 3-port UDP protocol (`50001`/`50002`/`50003`, CI-V `0xA4`, 48 kHz 16-bit mono LPCM) with Icom's passcode login.
+- **wfview** and **Icom RS-BA1** are expected to connect using `<digibridge-ip>`, port `50001`, and your `icom auth` credentials (not yet bench-verified). On the PC side, wfview can also expose Hamlib `rigctld` and virtual audio to other amateur radio apps.
+
+---
+
 ## Quick Start
 
 ### Prerequisites
