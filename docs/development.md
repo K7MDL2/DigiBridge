@@ -2579,28 +2579,6 @@ data-submode guard rejects FSK-D/PSK-D; an explicit TCI DIG_U/DIG_L mode
 selection still selects DATA A or reversed DATA A. Physical voice-mode
 routing and levels require separate configuration and bench verification.
 
-### TODO: retry stock ESP32-S3-DevKitC-1
-
-The operator soldered a bridge on the OTG-USB jumper, expected to provide
-DigiRig VBUS, and wants to compare the more open antenna arrangement.
-The jumper's electrical behavior is **not yet verified** for the exact board.
-
-Before applying host power or flashing:
-
-1. Identify board revision, module, flash/PSRAM and console port; verify the
-   native USB D+/D- pins and connector.
-2. Check the exact schematic and bridged jumper's 5 V path, current capability
-   and source isolation. Avoid USB-source backfeeding or competing supplies.
-3. Prepare an isolated board-appropriate partition/power configuration.
-   Do not reuse the USB-OTG board's GPIO-controlled power overlay or assume
-   its 8 MB layout matches the DevKitC-1.
-4. Obtain separate readiness for flash, RF-inhibited enumeration/bench and
-   RF comparison, retaining the validated priority-20 scheduling comparison.
-
-Reference: [Espressif DevKitC-1 v1.1 guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitc-1/user_guide_v1.1.html).
-No DevKitC-1 power test, flash, Wi-Fi-power change or RF transmission has been
-performed for this TODO.
-
 ### TODO: SDRoxide CI-V support for RF Gain, Preamp, and Attenuator
 
 SDRoxide (`sdroxide-cat/src/civ.rs`) does not currently emit CI-V commands for
@@ -2609,6 +2587,15 @@ rigs. DigiBridge already translates all three to Elecraft K3 CAT (`RG`, `PA`,
 `RA`) in `main/icom_lan.cpp` and polls `RG;PA;RA;` at 1 Hz in `main/main.cpp`;
 add or track upstream SDRoxide UI/CI-V support and test end-to-end once
 available.
+
+### TODO: Icom LAN TX meters (`0x15 11/12/13`) and wfview / RS-BA1 verification
+
+1. Map Icom CI-V TX meter queries `0x15 11` (PO), `0x15 12` (SWR), and
+   `0x15 13` (ALC) in `main/icom_lan.cpp` to live Elecraft K3 TX meter readback
+   (currently returning placeholder `0`).
+2. Bench-verify pure-network Icom LAN connectivity and audio with **wfview**
+   and **Icom RS-BA1** against DigiBridge (UDP `50001`/`50002`/`50003`, IC-705
+   `0xA4`).
 
 ## USB host diagnostic
 
