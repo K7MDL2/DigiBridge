@@ -1,10 +1,10 @@
 # DigiBridge
 
-DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** server that bridges a **DigiRig Mobile** USB interface (CAT serial + bidirectional 48 kHz audio) to a conventional amateur radio over Wi-Fi.
+DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** and **Icom LAN (RS-BA1)** bridge that connects a **DigiRig Mobile** USB interface (CAT serial + bidirectional 48 kHz audio) to a conventional amateur radio over Wi-Fi.
 
-It allows TCI-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, and RX/TX audio over a local network without running USB cables to the shack PC.
+It allows TCI-compatible or Icom LAN-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, antenna/squelch/power/S-meter, and RX/TX audio over a local network without running USB cables to the shack PC.
 
-This works for an Elecraft K3 today.  Other radios can be easily coded by adding their required equivalent CAT commands and creating a rig selection config option on the console.
+This works for an Elecraft K3 today, with a `rig` console selector (`K3` / `RigTBD`) in place so additional radios can be added cleanly.
 
 For LAN connected radios this project has little use.  For traditional analog interfaced radios, this allows a wireless interface with a local computer for use by programs that support TCI client functionality such as SDROxide (https://github.com/dividebysandwich/sdroxide).  That allows you to operate the radio from multiple locations without a normal computer nearby physically wired to the radio.
 
@@ -18,17 +18,24 @@ I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mob
 
 ## Features
 
-- **USB Host for DigiRig Mobile**: Hosts the DigiRig's internal USB hub, Silicon Labs CP210x CAT serial port, and 48 kHz USB Audio Class (UAC1) codec directly on the ESP32-S3 native USB port.
-- **TCI v1.9 Server (WebSocket port `50001`)**:
-  - 48 kHz stereo `float32` TCI receive and transmit audio streaming (single active client).
+- **USB Host for DigiRig Mobile**: Hosts the DigiRig's internal USB hub, Silicon Labs CP210x CAT serial port, and 48 kHz USB Audio Class (UAC1) codec directly on the ESP32-S3 native USB port (Core 1 pinned UAC driver with 10 ms isochronous URBs and PSRAM audio buffering).
+- **TCI v1.9 Server (WebSocket TCP port `50001`)**:
+  - 48 kHz stereo `float32` TCI receive and transmit audio streaming (single active client) backed by a 64-slot PSRAM ring buffer.
   - Elecraft K3 CAT frequency/mode readback and control, plus gated CAT PTT.
   - Half-duplex option to pause network RX audio during TCI-source TX.
-  - Bounded TX buffering with automatic RX/unkey safeguards on audio stall (500 ms), client disconnect, or control/output failure.
+  - Bounded TX buffering with automatic RX/unkey safeguards on audio stall (1500 ms), client disconnect, or control/output failure.
+- **Icom LAN / RS-BA1 Server (UDP ports `50001` / `50002` / `50003`)**:
+  - Emulates an Icom IC-705 (`0xA4`) over UDP with 48 kHz 16-bit mono LPCM audio (`768 kbps`, 4× lighter than TCI stereo float32) — ideal for AF-mode operation in SDRoxide.
+  - Full CI-V ↔ Elecraft K3 CAT translation: VFO A/B (including 6-byte 10 GHz+ BCD), mode & DATA, PTT, RF power (`PC`), squelch (`SQ`), RF gain (`RG`), piecewise K30 S-meter (`SM`), `ANT1/2` (`AN`), `RX ANT` (`AR`), RIT, `TUNE`, split (`FT`), and preamp/attenuator (`PA`/`RA`).
+  - Skips redundant K3 CAT writes when cached radio state already matches for fast PTT key-down.
+  - Configurable username/password stored in NVS (`icom auth`; default `digibridge`/`digibridge`).
+- **Live Protocol & Rig Profile Switching**:
+  - Switch network protocol live (`proto tci`, `proto icom`, or `proto both`) without rebooting.
+  - Select radio CAT profile live (`rig K3` or `rig RigTBD`), independent of the active network protocol.
 - **Persistent NVS Configuration**:
-  - Wi-Fi SSID and password saved on first boot and restored automatically (with a 15-second boot fallback prompt if connection fails).
-  - Software RX attenuation and USB codec TX volume saved and restored across reboots.
-  - Automatic Wi-Fi TX power backoff (`20 -> 14 -> 11 -> 8 dBm`) on close-range/power-rail stalls, saving the settled level to NVS while stepping back up if RSSI drops (`<= -70 dBm`).
-- **Interactive Serial Console & LAN Web UI**: Built-in `help`, `status` rollup, `log` level control (`off`, `error`, `warn`, `tci`, `info`), `tci`, `wifi`, `audio`, and `reboot` commands — accessible over USB serial or via a lightweight HTTP status/configuration web page (`http://<ip>/`) so the board can be operated and configured without a USB serial console attached.
+  - Wi-Fi SSID/password, static IP or DHCP, BSSID pin, TX power ceiling/auto backoff, TCI port, protocol mode, rig profile, Icom LAN credentials, Web UI auth hash, and RX/TX audio levels are all saved in NVS and restored on boot.
+  - Automatic Wi-Fi TX power management (starts at `14 dBm`, steps down `14 -> 11 -> 8 dBm` on close-range/power-rail stalls, and steps up to `20 dBm` if RSSI drops `<= -70 dBm`), saving the settled level to NVS.
+- **Interactive Serial Console & LAN Web UI**: Built-in `help`, `status` rollup, `log`, `proto`, `rig`, `tci`, `icom`, `wifi`, `audio`, `web`, and `reboot` commands — accessible over USB serial or via a password-protected HTTP status/configuration web page (`http://<ip>/`).
 
 > **Security & RF Safety Notice**
 >
@@ -41,10 +48,10 @@ I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mob
 
 | Hardware | Status | Notes |
 | --- | --- | --- |
-| **ESP32-S3-DevKitC-1** (default) | Supported | Native USB host on `GPIO19`/`GPIO20`, console on `UART0` (`GPIO43`/`GPIO44`). No software host VBUS/mux GPIOs — supply host 5 V VBUS via the board's USB-OTG jumper or external supply. |
+| **ESP32-S3-DevKitC-1** (default) | Supported | Native USB host on `GPIO19`/`GPIO20`, console on `UART0` (`GPIO43`/`GPIO44`), 8 MB Octal PSRAM (N16R8) enabled for audio rings. No software host VBUS/mux GPIOs — supply host 5 V VBUS via the board's USB-OTG jumper or external supply. |
 | **ESP32-S3-USB-OTG** | Supported | Uses onboard USB mux and current-limited host power GPIOs (`GPIO12`/`13`/`17`/`18`) and `partitions-otg.csv` (8 MB). **Do not apply `config/sdkconfig.otg` to a DevKitC-1.** |
 | **DigiRig Mobile** | Supported | CP210x (`10c4:ea60`) CAT + C-Media UAC1 (`0d8c:013c`) 48 kHz audio. |
-| **Elecraft K3** | Verified | 38400 8N1 CAT (`FA`, `MD`, `DT`, `TQ`, `TX`/`RX`). Other radios are not yet qualified. |
+| **Elecraft K3** | Verified | 38400 8N1 CAT (`FA`, `MD`, `DT`, `TQ`, `TX`/`RX`, `PC`, `SQ`, `RG`, `SM`, `AN`, `AR`, `FT`, `PA`, `RA`, `RT`, `RO`, `SWT`). Other radios are not yet qualified (`RigTBD` placeholder available via `rig`). |
 
 ---
 
@@ -137,11 +144,15 @@ Once booted, the console displays a `>` prompt. Run `log off` or `log error` if 
 | Command | Description |
 | --- | --- |
 | `help` / `?` | Show all available console commands. |
-| `status` | Print a rolled-up snapshot of board, uptime, heap, log level, Wi-Fi, TCI endpoint/client/last interval, and audio RX/TX state. |
+| `status` | Print a rolled-up snapshot of board, uptime, heap, log level, protocol, rig profile, Wi-Fi, TCI, Icom LAN, and audio RX/TX state. |
 | `log [off\|error\|warn\|tci\|info]` | Show or set background log output (`tci` shows `tci_rx` stats plus warnings/errors). |
+| `proto [tci\|icom\|both]` | Show or switch the active network protocol live and save to NVS (`icom-net`/`icomnet`/`icom-lan` accepted as aliases for `icom`). |
+| `rig [K3\|RigTBD]` | Show or switch the radio CAT profile live and save to NVS (independent of `proto`). |
 | `tci` | Show TCI server endpoint, connected client `IP:port`, streaming state, and K3 VFO A. |
 | `tci port <1-65535\|default>` | Set and save the TCI server port in NVS (`default` = `50001`) and restart the server live. |
 | `tci disconnect` | Immediately disconnect the currently connected TCI client. |
+| `icom` | Show Icom LAN (IC-705 `0xA4`) UDP server status, username, connected client, audio streaming, and TX state. |
+| `icom auth` | **USB serial console only.** Set and save the Icom LAN username and un-echoed password in NVS (default `digibridge`/`digibridge`). |
 | `wifi` | Show associated SSID, BSSID, channel, RSSI, IPv4 (`static` or `DHCP`), and Wi-Fi TX power mode/limit. |
 | `wifi set` | **USB serial console only.** Prompt for new Wi-Fi SSID and un-echoed password, save to NVS, and reconnect live without rebooting. |
 | `wifi ip <ip> [mask] [gw]` | Set and save a static IPv4 address in NVS (omitted `mask`/`gw` inherit current values or `/24` + `.1`). |
@@ -190,8 +201,8 @@ If `status` or `TCI interval` shows periodic 1–2 second `send max` spikes or w
 
 On boards sharing a single USB 5 V rail between the ESP32-S3 and DigiRig Mobile (such as an ESP32-S3-DevKitC-1 with a bridged USB-OTG jumper) or operating very close to an AP, `20 dBm` Wi-Fi TX bursts can cause sustained TCP stalls (`send avg >= 50 ms` with heavy packet drops):
 
-- **Automatic mode (default)**: `wifi txpower auto` steps Wi-Fi max TX power down along `20 -> 14 -> 11 -> 8 dBm` whenever `RSSI >= -65 dBm`, dropped frames exceed 20%, and `send avg >= 50 ms`. Once a lower level settles cleanly, it is saved to NVS and reused automatically on future boots; if RSSI later drops (`<= -70 dBm`), it steps back up.
-- **Re-run auto discovery**: Run `wifi txpower auto` to clear the saved level, reset to `20 dBm`, and re-discover the best level for a new location.
+- **Automatic mode (default)**: `wifi txpower auto` starts at `14 dBm`, steps down `14 -> 11 -> 8 dBm` whenever `RSSI >= -65 dBm`, dropped frames exceed 20%, and `send avg >= 50 ms`, and steps up to `20 dBm` if RSSI drops `<= -70 dBm`. Settled levels are saved to NVS and reused automatically on future boots.
+- **Re-run auto discovery**: Run `wifi txpower auto` to clear the saved level, reset to `14 dBm`, and re-discover the best level for a new location.
 - **Manual override**: Run `wifi txpower 11` (or any integer `2`–`20` dBm) to pin and save a fixed TX ceiling.
 
 ### Brief `K3 reported TX/pseudo-TX ON (TQ)` on client disconnect
@@ -223,7 +234,7 @@ When a TCI client disconnects or resets (`errno=104`), DigiBridge unconditionall
 | **`pyserial`** | PyPI | BSD-3-Clause | Serial port access for host diagnostic scripts |
 | **`sounddevice`** | PyPI | MIT *(wraps PortAudio: MIT)* | Optional host audio capture/playback utilities |
 
-> Protocols implemented natively in this repository (no third-party code copied): **TCI v1.9** (WebSocket text/binary) and **Elecraft K3 CAT**.
+> Protocols implemented natively in this repository (no third-party code copied): **TCI v1.9** (WebSocket text/binary), **Icom LAN (RS-BA1) / CI-V**, and **Elecraft K3 CAT**.
 
 ---
 
@@ -231,7 +242,7 @@ When a TCI client disconnects or resets (`errno=104`), DigiBridge unconditionall
 
 | Path | Description |
 | --- | --- |
-| [main/](main) | Firmware source (`main.cpp`, `board_config.h`, `tci_rx.cpp`, `tci_control.h`, `audio_capture.cpp`, `Kconfig.projbuild`) |
+| [main/](main) | Firmware source (`main.cpp`, `board_config.h`, `tci_rx.cpp`, `tci_control.h`, `icom_lan.h`, `icom_lan.cpp`, `web_ui.h`, `web_ui.cpp`, `audio_capture.cpp`, `Kconfig.projbuild`) |
 | [config/](config) | Board (`sdkconfig.devkitc1`, `sdkconfig.otg`) and application (`sdkconfig.tci-rx`, `sdkconfig.tci-control`, `sdkconfig.tci-tx`) overlays |
 | [diagnostics/](diagnostics/README.md) | Retained bench diagnostics, USB timing instrumentation, Kconfig (`DigiBridge -> Diagnostics`), offline unit tests, and host tools |
 | [docs/development.md](docs/development.md) | Engineering changelog, validation records, hardware notes, and bench measurements |

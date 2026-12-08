@@ -254,13 +254,36 @@ button.warn{background:#fff0f0;border-color:#c66;color:#900}
 </head>
 <body>
 <h1>DigiBridge</h1>
-<p class="note">ESP32-S3 TCI Server — HTTP Basic login enabled (set/reset password via USB serial console only).</p>
+<p class="note">ESP32-S3 TCI &amp; Icom LAN Bridge — HTTP Basic login enabled (set/reset password via USB serial console only).</p>
 
 <h2>Status <button type="button" onclick="refreshStatus()">Refresh</button></h2>
 <pre id="status">Loading...</pre>
 
 <h2>Quick Controls</h2>
 <div class="grid">
+  <div class="card">
+    <strong>Protocol &amp; Rig Profile</strong>
+    <div class="row">
+      <label>Protocol
+        <select id="protoSel">
+          <option value="both">Both (TCI + Icom LAN)</option>
+          <option value="tci">TCI only</option>
+          <option value="icom">Icom LAN only</option>
+        </select>
+      </label>
+      <button type="button" onclick="run('proto '+protoSel.value)">Apply</button>
+    </div>
+    <div class="row">
+      <label>Rig CAT
+        <select id="rigSel">
+          <option value="K3">Elecraft K3</option>
+          <option value="RigTBD">RigTBD (idle)</option>
+        </select>
+      </label>
+      <button type="button" onclick="run('rig '+rigSel.value)">Apply</button>
+    </div>
+  </div>
+
   <div class="card">
     <strong>Audio Levels</strong>
     <div class="row">
@@ -324,14 +347,17 @@ button.warn{background:#fff0f0;border-color:#c66;color:#900}
 <h2>Console Command</h2>
 <div class="row">
   <button type="button" onclick="run('status')">Status</button>
-  <button type="button" onclick="run('wifi')">Wi-Fi</button>
+  <button type="button" onclick="run('proto')">Proto</button>
+  <button type="button" onclick="run('rig')">Rig</button>
+  <button type="button" onclick="run('icom')">Icom LAN</button>
   <button type="button" onclick="run('tci')">TCI</button>
+  <button type="button" onclick="run('wifi')">Wi-Fi</button>
   <button type="button" onclick="run('audio')">Audio</button>
   <button type="button" onclick="run('log')">Log Level</button>
   <button type="button" onclick="run('help')">Help</button>
 </div>
 <form id="cmdForm" class="row">
-  <input id="cmdInput" placeholder="help | status | wifi | tci | audio" style="flex:1;min-width:14em">
+  <input id="cmdInput" placeholder="help | status | proto | rig | icom | tci | wifi | audio" style="flex:1;min-width:14em">
   <button type="submit">Send</button>
 </form>
 <pre id="cmdOut"></pre>
@@ -340,11 +366,19 @@ button.warn{background:#fff0f0;border-color:#c66;color:#900}
 const statusEl = document.getElementById('status');
 const outEl = document.getElementById('cmdOut');
 const cmdInput = document.getElementById('cmdInput');
+const protoSel = document.getElementById('protoSel');
+const rigSel = document.getElementById('rigSel');
 
 async function refreshStatus() {
   try {
     const r = await fetch('/status');
-    statusEl.textContent = await r.text();
+    const txt = await r.text();
+    statusEl.textContent = txt;
+    const m = txt.match(/Protocol:\s*(\w+);\s*Rig:\s*(\w+)/);
+    if (m) {
+      if (document.activeElement !== protoSel) protoSel.value = m[1];
+      if (document.activeElement !== rigSel) rigSel.value = m[2];
+    }
   } catch (e) {
     statusEl.textContent = 'No response from DigiBridge';
   }
@@ -424,7 +458,7 @@ static esp_err_t handle_status(httpd_req_t *req)
     if (!check_web_auth(req)) {
         return ESP_OK;
     }
-    char reply[1536] = {};
+    char reply[2048] = {};
     tci_console_exec("status", reply, sizeof(reply));
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -456,7 +490,7 @@ static esp_err_t handle_cmd(httpd_req_t *req)
     body[received] = '\0';
     const std::string cmd = decode_form_cmd(body, static_cast<size_t>(received));
 
-    char reply[1536] = {};
+    char reply[2048] = {};
     tci_console_exec(cmd.c_str(), reply, sizeof(reply));
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");

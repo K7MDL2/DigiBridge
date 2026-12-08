@@ -289,16 +289,17 @@ static void maybe_adjust_wifi_tx_power(uint32_t captured, uint32_t dropped,
                                        int8_t rssi)
 {
     static constexpr int8_t kPowerStepsQdbm[] = {80, 56, 44, 32};  // 20, 14, 11, 8 dBm
+    static constexpr int8_t kAutoStartQdbm = 56;                   // 14 dBm safe default
     static bool active_backoff = false;
     static bool gave_up = false;
-    static int8_t orig_qdbm = 80;
+    static int8_t orig_qdbm = kAutoStartQdbm;
     static int8_t floor_bad_intervals = 0;
 
     if (wifi_tx_power_reset.exchange(false)) {
         const int8_t saved = wifi_auto_saved_qdbm.load();
-        active_backoff = (saved >= 8 && saved < 80);
+        active_backoff = (saved >= 8 && saved < kAutoStartQdbm);
         gave_up = false;
-        orig_qdbm = 80;
+        orig_qdbm = kAutoStartQdbm;
         floor_bad_intervals = 0;
     }
     if (!wifi_tx_power_auto.load() || captured < 48000) {
@@ -363,10 +364,10 @@ static void maybe_adjust_wifi_tx_power(uint32_t captured, uint32_t dropped,
         }
     }
 
-    if (active_backoff && rssi <= -70 && cur_qdbm < orig_qdbm) {
-        int8_t next_qdbm = orig_qdbm;
+    if (rssi <= -70 && cur_qdbm < 80) {
+        int8_t next_qdbm = 80;
         for (size_t i = sizeof(kPowerStepsQdbm) / sizeof(kPowerStepsQdbm[0]); i-- > 0;) {
-            if (kPowerStepsQdbm[i] > cur_qdbm && kPowerStepsQdbm[i] <= orig_qdbm) {
+            if (kPowerStepsQdbm[i] > cur_qdbm && kPowerStepsQdbm[i] <= 80) {
                 next_qdbm = kPowerStepsQdbm[i];
                 break;
             }
@@ -376,12 +377,11 @@ static void maybe_adjust_wifi_tx_power(uint32_t captured, uint32_t dropped,
                      "Wi-Fi auto TX power: weak RSSI (%d dBm), raising %d.%02d -> %d.%02d dBm",
                      rssi, cur_qdbm / 4, (cur_qdbm % 4) * 25,
                      next_qdbm / 4, (next_qdbm % 4) * 25);
-            if (next_qdbm >= orig_qdbm) {
+            if (next_qdbm >= kAutoStartQdbm) {
                 active_backoff = false;
-                if (wifi_auto_saved_qdbm.load() != orig_qdbm) {
-                    clear_nvs_key(kWifiNvsAutoTxPowerKey);
-                    wifi_auto_saved_qdbm.store(0);
-                }
+            }
+            if (save_nvs_qdbm(kWifiNvsAutoTxPowerKey, next_qdbm) == ESP_OK) {
+                wifi_auto_saved_qdbm.store(next_qdbm);
             }
         }
     }
@@ -2230,11 +2230,11 @@ static void set_wifi_tx_power_cmd(const char *arg)
             ESP_LOGW(TAG, "Could not clear saved Wi-Fi TX power: %s", esp_err_to_name(clear_err));
         }
         (void)clear_nvs_key(kWifiNvsAutoTxPowerKey);
-        const esp_err_t err = esp_wifi_set_max_tx_power(80);
+        const esp_err_t err = esp_wifi_set_max_tx_power(56);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Could not reset Wi-Fi TX power to 20 dBm: %s", esp_err_to_name(err));
+            ESP_LOGW(TAG, "Could not set Wi-Fi TX power to 14 dBm: %s", esp_err_to_name(err));
         }
-        console_printf("Wi-Fi TX power set to auto (starting at 20.00 dBm; steps 20->14->11->8 dBm on close-range stalls).\n");
+        console_printf("Wi-Fi TX power set to auto (starting at 14.00 dBm; steps down 14->11->8 dBm on stalls, up to 20 dBm if RSSI <= -70 dBm).\n");
         return;
     }
     char *end = nullptr;
@@ -2979,7 +2979,12 @@ static void network_task(void *)
                 ESP_LOGW(TAG, "Could not apply saved auto Wi-Fi TX power: %s", esp_err_to_name(pwr_err));
             }
         } else {
-            ESP_LOGI(TAG, "Wi-Fi TX power mode: auto (steps down 20->14->11->8 dBm on close-range stalls)");
+            const esp_err_t pwr_err = esp_wifi_set_max_tx_power(56);
+            if (pwr_err == ESP_OK) {
+                ESP_LOGI(TAG, "Wi-Fi TX power mode: auto (starting at 14.00 dBm; steps down 14->11->8 on stalls, up to 20 if RSSI <= -70 dBm)");
+            } else {
+                ESP_LOGW(TAG, "Could not set initial auto Wi-Fi TX power to 14 dBm: %s", esp_err_to_name(pwr_err));
+            }
         }
     }
 
