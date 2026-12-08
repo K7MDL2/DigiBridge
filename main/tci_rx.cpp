@@ -5,6 +5,7 @@
 #include "tci_rx.h"
 #include "audio_capture.h"
 #include "board_config.h"
+#include "icom_lan.h"
 #include "web_ui.h"
 
 #include <atomic>
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <strings.h>
 #include <unistd.h>
 #if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
 #include <cmath>
@@ -159,8 +161,77 @@ static constexpr const char *kWifiNvsIpAddrKey = "ip_addr";
 static constexpr const char *kWifiNvsIpMaskKey = "ip_mask";
 static constexpr const char *kWifiNvsIpGwKey = "ip_gw";
 static constexpr const char *kWifiNvsBssidKey = "bssid";
+static constexpr const char *kWifiNvsProtoKey = "proto";
+static constexpr const char *kWifiNvsRigKey = "rig";
 static std::atomic<bool> wifi_static_ip_enabled{false};
 static std::atomic<bool> wifi_bssid_pinned{false};
+static std::atomic<uint8_t> active_protocol{static_cast<uint8_t>(ProtocolMode::Both)};
+static std::atomic<uint8_t> active_rig{static_cast<uint8_t>(RigType::K3)};
+
+RigType digibridge_rig_type()
+{
+    return static_cast<RigType>(active_rig.load());
+}
+
+const char *digibridge_rig_name(RigType rig)
+{
+    switch (rig) {
+    case RigType::K3:
+        return "K3";
+    case RigType::RigTBD:
+        return "RigTBD";
+    }
+    return "K3";
+}
+
+ProtocolMode digibridge_protocol_mode()
+{
+    return static_cast<ProtocolMode>(active_protocol.load());
+}
+
+const char *digibridge_protocol_name(ProtocolMode mode)
+{
+    switch (mode) {
+    case ProtocolMode::Both:
+        return "both";
+    case ProtocolMode::Tci:
+        return "tci";
+    case ProtocolMode::Icom:
+        return "icom";
+    }
+    return "both";
+}
+
+static bool load_nvs_u8(const char *key, uint8_t &out)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(kWifiNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return false;
+    }
+    uint8_t stored = 0;
+    const esp_err_t err = nvs_get_u8(handle, key, &stored);
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        return false;
+    }
+    out = stored;
+    return true;
+}
+
+static esp_err_t save_nvs_u8(const char *key, uint8_t value)
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kWifiNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(handle, key, value);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
 
 static bool load_nvs_qdbm(const char *key, int8_t &qdbm)
 {
@@ -1506,6 +1577,12 @@ static void audio_level_work(void *arg)
 
 static void print_tci_status()
 {
+    if (digibridge_protocol_mode() == ProtocolMode::Icom) {
+        console_printf("TCI server: disabled (use 'proto tci' or 'proto both').\n");
+        const uint32_t hz = frequency.load();
+        console_printf("K3 VFO A: %" PRIu32 " Hz.\n", hz);
+        return;
+    }
     const int fd = client_fd.load();
     char peer[sizeof(client_peer)];
     get_client_peer(peer, sizeof(peer));
@@ -1800,6 +1877,11 @@ static void set_tci_port_cmd(const char *arg)
         httpd_stop(old_handle);
     }
     tci_server_port.store(new_port);
+    if (digibridge_protocol_mode() == ProtocolMode::Icom) {
+        console_printf("TCI port set to %u and saved to NVS (TCI server currently disabled by 'proto icom').\n",
+                       new_port);
+        return;
+    }
     const esp_err_t start_err = start_server();
     if (start_err != ESP_OK) {
         console_printf("TCI port %u saved, but server restart failed: %s (reboot to apply).\n",
@@ -1807,6 +1889,106 @@ static void set_tci_port_cmd(const char *arg)
         return;
     }
     console_printf("TCI port set to %u, saved to NVS, and server restarted.\n", new_port);
+}
+
+static void stop_tci_server()
+{
+    tci_stop_tx();
+    streaming.store(false);
+    generation.fetch_add(1);
+    const int fd = client_fd.exchange(-1);
+    set_client_peer("none");
+    if (fd >= 0) {
+        (void)shutdown(fd, SHUT_RDWR);
+    }
+    httpd_handle_t old_handle = server.exchange(nullptr);
+    if (old_handle) {
+        httpd_stop(old_handle);
+    }
+}
+
+static void handle_proto_cmd(const char *arg)
+{
+    while (*arg == ' ') {
+        ++arg;
+    }
+    if (*arg == '\0') {
+        console_printf("Protocol mode: %s (options: tci | icom | both).\n",
+                       digibridge_protocol_name(digibridge_protocol_mode()));
+        return;
+    }
+    ProtocolMode next = ProtocolMode::Both;
+    if (strcasecmp(arg, "tci") == 0) {
+        next = ProtocolMode::Tci;
+    } else if (strcasecmp(arg, "icom") == 0 || strcasecmp(arg, "icom-net") == 0 ||
+               strcasecmp(arg, "icomnet") == 0 || strcasecmp(arg, "icom-lan") == 0) {
+        next = ProtocolMode::Icom;
+    } else if (strcasecmp(arg, "both") == 0) {
+        next = ProtocolMode::Both;
+    } else {
+        console_printf("Invalid protocol '%s'. Use: proto [tci|icom|both]\n", arg);
+        return;
+    }
+#if !CONFIG_DIGIBRIDGE_ICOM_LAN
+    if (next == ProtocolMode::Icom) {
+        console_printf("Icom LAN is disabled at build time (CONFIG_DIGIBRIDGE_ICOM_LAN=n).\n");
+        return;
+    }
+#endif
+    const esp_err_t save_err = save_nvs_u8(kWifiNvsProtoKey, static_cast<uint8_t>(next));
+    if (save_err != ESP_OK) {
+        console_printf("Could not save protocol mode to NVS: %s\n", esp_err_to_name(save_err));
+        return;
+    }
+    active_protocol.store(static_cast<uint8_t>(next));
+    const bool want_tci = (next != ProtocolMode::Icom);
+    const bool want_icom = (next != ProtocolMode::Tci);
+    icom_lan_set_enabled(want_icom);
+    if (!want_tci) {
+        stop_tci_server();
+    } else if (!server.load()) {
+        const esp_err_t start_err = start_server();
+        if (start_err != ESP_OK) {
+            console_printf("Protocol '%s' saved, but TCI server start failed: %s\n",
+                           digibridge_protocol_name(next), esp_err_to_name(start_err));
+            return;
+        }
+    }
+    console_printf("Protocol mode set to %s (saved to NVS; applied live).\n",
+                   digibridge_protocol_name(next));
+}
+
+static void handle_rig_cmd(const char *arg)
+{
+    while (*arg == ' ') {
+        ++arg;
+    }
+    if (*arg == '\0') {
+        console_printf("Rig profile: %s (options: K3 | RigTBD).\n",
+                       digibridge_rig_name(digibridge_rig_type()));
+        return;
+    }
+    RigType next = RigType::K3;
+    if (strcasecmp(arg, "k3") == 0) {
+        next = RigType::K3;
+    } else if (strcasecmp(arg, "rigtbd") == 0 || strcasecmp(arg, "tbd") == 0) {
+        next = RigType::RigTBD;
+    } else {
+        console_printf("Invalid rig '%s'. Use: rig [K3|RigTBD]\n", arg);
+        return;
+    }
+    const esp_err_t save_err = save_nvs_u8(kWifiNvsRigKey, static_cast<uint8_t>(next));
+    if (save_err != ESP_OK) {
+        console_printf("Could not save rig profile to NVS: %s\n", esp_err_to_name(save_err));
+        return;
+    }
+    if (digibridge_rig_type() != next) {
+        tci_stop_tx();
+        icom_lan_stop_tx();
+    }
+    active_rig.store(static_cast<uint8_t>(next));
+    console_printf("Rig profile set to %s (saved to NVS; applied live).\n",
+                   digibridge_rig_name(next));
 }
 
 static bool parse_ipv4(const char *text, esp_ip4_addr_t &out)
@@ -2108,8 +2290,18 @@ static void print_full_status(SemaphoreHandle_t done)
                    esp_get_free_heap_size(),
                    static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
                    log_preset_name(current_log_preset));
+    console_printf("Protocol: %s; Rig: %s.\n",
+                   digibridge_protocol_name(digibridge_protocol_mode()),
+                   digibridge_rig_name(digibridge_rig_type()));
     print_wifi_status();
     print_tci_status();
+#if CONFIG_DIGIBRIDGE_ICOM_LAN
+    {
+        char icom_buf[160];
+        icom_lan_status(icom_buf, sizeof(icom_buf));
+        console_printf("%s\n", icom_buf);
+    }
+#endif
     LastTciInterval snap = {};
     portENTER_CRITICAL(&last_interval_mux);
     snap = last_tci_interval;
@@ -2135,8 +2327,15 @@ static void print_full_status(SemaphoreHandle_t done)
         } else {
             console_printf("Audio status unavailable: %s.\n", esp_err_to_name(req.result));
         }
+    } else if (!handle) {
+        req.result = audio_level_control(req.command, req.state);
+        if (req.result == ESP_OK) {
+            print_audio_state(req.state);
+        } else {
+            console_printf("Audio status unavailable: %s.\n", esp_err_to_name(req.result));
+        }
     } else {
-        console_printf("Audio status unavailable: TCI server not running.\n");
+        console_printf("Audio status unavailable.\n");
     }
     console_printf("-------------------------\n");
 }
@@ -2154,6 +2353,10 @@ static void print_console_help()
         "  tci                         Show TCI endpoint, client IP, streaming, VFO A\n"
         "  tci port <1-65535|default>  Set/save TCI server port and restart server\n"
         "  tci disconnect              Disconnect the active TCI client immediately\n"
+        "  proto [tci|icom|both]       Show or switch network protocol (current: %s)\n"
+        "  rig [K3|RigTBD]             Show or switch rig CAT profile (current: %s)\n"
+        "  icom                        Show Icom LAN (IC-705) server status\n"
+        "  icom auth                   Set/save Icom LAN username/password (USB serial only)\n"
         "  wifi                        Show AP SSID, BSSID, channel, RSSI, IP, TX power\n"
         "  wifi set                    Change/save Wi-Fi SSID and password live (USB serial only)\n"
         "  wifi ip <ip> [mask] [gw]    Set/save static IPv4 (or 'wifi ip dhcp')\n"
@@ -2168,7 +2371,9 @@ static void print_console_help()
         "  web clear                   Lock Web UI by clearing saved login (USB serial only)\n"
         "  reboot                      Stop TX and restart DigiBridge\n"
         "Tip: run 'log off' or 'log error' to keep menus from scrolling off screen.\n",
-        log_preset_name(current_log_preset));
+        log_preset_name(current_log_preset),
+        digibridge_protocol_name(digibridge_protocol_mode()),
+        digibridge_rig_name(digibridge_rig_type()));
 }
 
 static void handle_log_cmd(const char *arg)
@@ -2339,6 +2544,65 @@ static void execute_console_command(const char *raw_command, SemaphoreHandle_t d
         print_tci_status();
         return;
     }
+    if (std::strcmp(command, "proto") == 0) {
+        handle_proto_cmd("");
+        return;
+    }
+    if (std::strncmp(command, "proto ", 6) == 0) {
+        handle_proto_cmd(command + 6);
+        return;
+    }
+    if (std::strcmp(command, "rig") == 0) {
+        handle_rig_cmd("");
+        return;
+    }
+    if (std::strncmp(command, "rig ", 4) == 0) {
+        handle_rig_cmd(command + 4);
+        return;
+    }
+#if CONFIG_DIGIBRIDGE_ICOM_LAN
+    if (std::strcmp(command, "icom") == 0) {
+        char icom_buf[160];
+        icom_lan_status(icom_buf, sizeof(icom_buf));
+        console_printf("%s\n", icom_buf);
+        return;
+    }
+    if (std::strcmp(command, "icom auth") == 0) {
+        if (from_web) {
+            console_printf("Refused over HTTP; run 'icom auth' on USB serial.\n");
+            return;
+        }
+        esp_log_level_set("*", ESP_LOG_NONE);
+        char new_user[24] = {};
+        char new_pass[24] = {};
+        std::printf("\nIcom LAN username (1-16 chars, empty to cancel): ");
+        std::fflush(stdout);
+        const bool u_ok = read_line(new_user, sizeof(new_user), true);
+        if (!u_ok || !new_user[0]) {
+            apply_log_preset(current_log_preset);
+            std::printf("Cancelled.\n");
+            return;
+        }
+        std::printf("Icom LAN password (1-16 chars, not echoed): ");
+        std::fflush(stdout);
+        const bool p_ok = read_line(new_pass, sizeof(new_pass), false);
+        std::printf("\n");
+        apply_log_preset(current_log_preset);
+        if (!p_ok || !new_pass[0]) {
+            std::memset(new_pass, 0, sizeof(new_pass));
+            std::printf("Cancelled.\n");
+            return;
+        }
+        const esp_err_t err = icom_lan_set_credentials(new_user, new_pass);
+        std::memset(new_pass, 0, sizeof(new_pass));
+        if (err == ESP_OK) {
+            std::printf("Icom LAN credentials saved for user '%s'.\n", new_user);
+        } else {
+            std::printf("Failed to save Icom LAN credentials: %s\n", esp_err_to_name(err));
+        }
+        return;
+    }
+#endif
     if (std::strncmp(command, "tci port ", 9) == 0) {
         set_tci_port_cmd(command + 9);
         return;
@@ -2399,16 +2663,19 @@ static void execute_console_command(const char *raw_command, SemaphoreHandle_t d
         return;
     }
     const auto handle = server.load();
-    if (!handle || !done) {
-        console_printf("Audio command unavailable: TCI server not running.\n");
+    if (handle && done) {
+        esp_err_t err = httpd_queue_work(handle, audio_level_work, &request);
+        if (err != ESP_OK) {
+            console_printf("Cannot queue audio command: %s\n", esp_err_to_name(err));
+            return;
+        }
+        xSemaphoreTake(done, portMAX_DELAY);
+    } else if (!handle) {
+        request.result = audio_level_control(request.command, request.state);
+    } else {
+        console_printf("Audio command unavailable.\n");
         return;
     }
-    esp_err_t err = httpd_queue_work(handle, audio_level_work, &request);
-    if (err != ESP_OK) {
-        console_printf("Cannot queue audio command: %s\n", esp_err_to_name(err));
-        return;
-    }
-    xSemaphoreTake(done, portMAX_DELAY);
     if (request.result != ESP_OK) {
         console_printf("Audio command failed: %s; check logs before retrying.\n",
                        esp_err_to_name(request.result));
@@ -2480,11 +2747,13 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_has_ip.store(false);
+        icom_lan_set_network_up(false, 0);
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
         network_up.store(false);
         generation.fetch_add(1);
 #endif
         tci_stop_tx();
+        icom_lan_stop_tx();
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
         const int fd = client_fd.load();
         if (fd >= 0) {
@@ -2507,6 +2776,7 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
             xSemaphoreGive(wifi_got_ip_sem);
         }
         const auto *event = static_cast<ip_event_got_ip_t *>(data);
+        icom_lan_set_network_up(true, ntohl(event->ip_info.ip.addr));
         ESP_LOGI(TAG, "TCI endpoint ws://" IPSTR ":%u/",
                  IP2STR(&event->ip_info.ip), tci_server_port.load());
 #if CONFIG_DIGIBRIDGE_WEB_UI
@@ -2589,6 +2859,19 @@ static void network_task(void *)
     }
     ESP_ERROR_CHECK(nvs_err);
 
+    uint8_t saved_proto = static_cast<uint8_t>(ProtocolMode::Both);
+    if (load_nvs_u8(kWifiNvsProtoKey, saved_proto) && saved_proto <= static_cast<uint8_t>(ProtocolMode::Icom)) {
+        active_protocol.store(saved_proto);
+    }
+    uint8_t saved_rig = static_cast<uint8_t>(RigType::K3);
+    if (load_nvs_u8(kWifiNvsRigKey, saved_rig) && saved_rig <= static_cast<uint8_t>(RigType::RigTBD)) {
+        active_rig.store(saved_rig);
+    }
+    icom_lan_set_enabled(digibridge_protocol_mode() != ProtocolMode::Tci);
+    ESP_LOGI(TAG, "Active protocol: %s; rig profile: %s",
+             digibridge_protocol_name(digibridge_protocol_mode()),
+             digibridge_rig_name(digibridge_rig_type()));
+
     wifi_got_ip_sem = xSemaphoreCreateBinary();
     if (!wifi_got_ip_sem) {
         ESP_LOGE(TAG, "Cannot create Wi-Fi connect semaphore");
@@ -2655,11 +2938,15 @@ static void network_task(void *)
     console_exec_mux = xSemaphoreCreateMutex();
     console_done_sem = xSemaphoreCreateBinary();
 #endif
-    const esp_err_t server_err = start_server();
-    if (server_err != ESP_OK) {
-        ESP_LOGE(TAG, "TCI server startup failed: %s", esp_err_to_name(server_err));
-        vTaskDelete(nullptr);
-        return;
+    if (digibridge_protocol_mode() != ProtocolMode::Icom) {
+        const esp_err_t server_err = start_server();
+        if (server_err != ESP_OK) {
+            ESP_LOGE(TAG, "TCI server startup failed: %s", esp_err_to_name(server_err));
+            vTaskDelete(nullptr);
+            return;
+        }
+    } else {
+        ESP_LOGI(TAG, "TCI server disabled by saved 'proto icom' setting");
     }
 #if CONFIG_DIGIBRIDGE_WEB_UI
     if (start_web_ui() != ESP_OK) {
@@ -2771,6 +3058,12 @@ static void synthetic_audio_task(void *)
 esp_err_t start_tci_rx()
 {
     init_audio_packet_pool();
+#if CONFIG_DIGIBRIDGE_ICOM_LAN
+    const esp_err_t icom_err = start_icom_lan();
+    if (icom_err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot start Icom LAN server: %s", esp_err_to_name(icom_err));
+    }
+#endif
 #if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
     if (xTaskCreate(synthetic_audio_task, "tci_synthetic", 4096, nullptr, 5, nullptr) != pdPASS) {
         return ESP_ERR_NO_MEM;

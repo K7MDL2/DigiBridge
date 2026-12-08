@@ -8,9 +8,11 @@
 #include <cstring>
 #include <mutex>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "usb/uac_host.h"
@@ -19,6 +21,7 @@
 #include "nvs_flash.h"
 #endif
 #if CONFIG_DIGIBRIDGE_TCI_RX
+#include "icom_lan.h"
 #include "tci_rx.h"
 #endif
 
@@ -342,19 +345,30 @@ void audio_tx_flush()
 #endif
 }
 
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+static bool any_tx_active() {
+    return tci_tx_active() || icom_lan_tx_active();
+}
+static uint32_t active_tx_generation() {
+    return (icom_lan_tx_active() || icom_lan_tx_confirm_pending())
+        ? icom_lan_tx_generation()
+        : tci_tx_generation();
+}
+#endif
+
 esp_err_t audio_tx_enqueue(const uint8_t *pcm, size_t length, uint32_t epoch)
 {
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
     if (!pcm || !length || (length % 4) || length > 8192) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!output_ready.load() || !tx_packets || epoch != tci_tx_generation()) {
+    if (!output_ready.load() || !tx_packets || epoch != active_tx_generation()) {
         return ESP_ERR_INVALID_STATE;
     }
     static TxPacket packet;
     packet.epoch = epoch;
     for (size_t offset = 0; offset < length; offset += packet.length) {
-        if (epoch != tci_tx_generation()) {
+        if (epoch != active_tx_generation()) {
             return ESP_ERR_INVALID_STATE;
         }
         packet.length = length - offset;
@@ -585,6 +599,7 @@ static void capture_audio(const AudioEvent &event)
                 }
 #if CONFIG_DIGIBRIDGE_TCI_RX && !CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
                 tci_rx_audio(buffer, count);
+                icom_lan_rx_audio(buffer, count);
 #endif
                 for (uint32_t i = 0; i < count; i += 2) {
                     const int32_t sample = static_cast<int16_t>(
@@ -651,7 +666,7 @@ static void output_task(void *)
                 }
                 ESP_LOGW(TAG, "Unexpected TCI output event");
             }
-            if (active && (!tci_tx_active() || epoch != tci_tx_generation())) {
+            if (active && (!any_tx_active() || epoch != active_tx_generation())) {
                 err = uac_host_device_suspend(device);
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "Cannot flush/suspend TCI output: %s", esp_err_to_name(err));
@@ -666,24 +681,27 @@ static void output_task(void *)
                          underruns - startup_underruns, buffered_waits, uac_event_task_priority);
                 ESP_LOGI(TAG, "TCI output suspended; queued USB audio flushed");
             }
-            if (!tci_tx_active()) {
+            if (!any_tx_active()) {
                 priming_at = 0;
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
             if (!active) {
-                if (!priming_at || epoch != tci_tx_generation()) {
-                    epoch = tci_tx_generation();
+                if (!priming_at || epoch != active_tx_generation()) {
+                    epoch = active_tx_generation();
                     priming_at = esp_timer_get_time();
                 }
-                tci_tx_request_audio();
+                if (tci_tx_active()) {
+                    tci_tx_request_audio();
+                }
                 const UBaseType_t queued = uxQueueMessagesWaiting(tx_packets);
-                if (!queued || (queued < tci_tx_packet_slots &&
+                const UBaseType_t min_blocks = icom_lan_tx_active() ? 12 : tci_tx_packet_slots;
+                if (!queued || (queued < min_blocks &&
                                 esp_timer_get_time() - priming_at < 200000)) {
                     vTaskDelay(pdMS_TO_TICKS(10));
                     continue;
                 }
-                if (!tci_tx_active() || epoch != tci_tx_generation()) {
+                if (!any_tx_active() || epoch != active_tx_generation()) {
                     continue;
                 }
                 err = uac_host_device_resume(device);
@@ -705,9 +723,11 @@ static void output_task(void *)
                          static_cast<unsigned>(queued),
                          (esp_timer_get_time() - priming_at) / 1000);
             }
-            tci_tx_request_audio();
+            if (tci_tx_active()) {
+                tci_tx_request_audio();
+            }
             const bool received = xQueueReceive(tx_packets, &packet, pdMS_TO_TICKS(10)) == pdTRUE;
-            if (!tci_tx_active() || epoch != tci_tx_generation()) {
+            if (!any_tx_active() || epoch != active_tx_generation()) {
                 continue;
             }
             if (received && packet.epoch != epoch) {
@@ -749,7 +769,9 @@ static void output_task(void *)
                              (last_network_at - started_at) / 1000);
                 }
                 network_total += length;
-                tci_tx_audio_consumed(static_cast<uint32_t>(length / 4), epoch);
+                if (tci_tx_active()) {
+                    tci_tx_audio_consumed(static_cast<uint32_t>(length / 4), epoch);
+                }
             }
             if (esp_timer_get_time() >= report_at) {
                 ESP_LOGI(TAG, "TCI output accepted %" PRIu64 " bytes (network=%" PRIu64
@@ -852,7 +874,14 @@ esp_err_t start_audio_capture_diagnostic()
         return ESP_ERR_NO_MEM;
     }
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+#if CONFIG_SPIRAM
+    tx_packets = xQueueCreateWithCaps(16, sizeof(TxPacket), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tx_packets) {
+        tx_packets = xQueueCreate(tci_tx_packet_slots, sizeof(TxPacket));
+    }
+#else
     tx_packets = xQueueCreate(tci_tx_packet_slots, sizeof(TxPacket));
+#endif
     if (!tx_packets) {
         vTaskDelete(capture_task);
         vQueueDelete(output_events);

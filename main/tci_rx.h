@@ -25,3 +25,19 @@ void tci_audio_status();
 void tci_console_exec(const char *command, char *reply, size_t reply_size);
 esp_err_t cat_queue_control(const CatControl &control, uint32_t session);
 void cat_cancel_tx();
+
+enum class RigType : uint8_t {
+    K3 = 0,
+    RigTBD = 1,
+};
+
+enum class ProtocolMode : uint8_t {
+    Both = 0,
+    Tci = 1,
+    Icom = 2,
+};
+
+RigType digibridge_rig_type();
+const char *digibridge_rig_name(RigType rig);
+ProtocolMode digibridge_protocol_mode();
+const char *digibridge_protocol_name(ProtocolMode mode);

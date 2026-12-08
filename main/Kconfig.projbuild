@@ -68,6 +68,16 @@ config DIGIBRIDGE_TCI_MUTE_RX_DURING_TX
         continues, but network RX audio pauses during TCI-source transmit
         and resumes on unkey. CAT-only PTT does not pause network audio.
 
+config DIGIBRIDGE_ICOM_LAN
+    bool "Enable Icom LAN (RS-BA1) UDP server emulation"
+    depends on DIGIBRIDGE_TCI_RX
+    default y
+    help
+        Expose the K3 and DigiRig Mobile as an Icom LAN transceiver
+        (IC-705 0xA4) on UDP ports 50001/50002/50003 with 48 kHz 16-bit
+        mono UDP audio and CI-V to K3 CAT translation (frequency, mode,
+        DATA, PTT, squelch, RF gain, RF power, S-meter, preamp/atten/ant).
+
 config DIGIBRIDGE_WEB_UI
     bool "Enable LAN web status and config UI"
     depends on DIGIBRIDGE_TCI_RX

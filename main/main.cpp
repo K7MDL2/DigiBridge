@@ -21,6 +21,7 @@
 #include "usb/vcp_cp210x.hpp"
 
 #if CONFIG_DIGIBRIDGE_TCI_RX
+#include "icom_lan.h"
 #include "tci_rx.h"
 static std::atomic<TickType_t> last_k3_reply{0};
 static std::atomic<bool> k3_reply_seen{false};
@@ -200,6 +201,22 @@ static void on_new_device(usb_device_handle_t device)
     print_audio_descriptors(config);
 }
 
+static QueueHandle_t raw_cat_queue = nullptr;
+
+struct RawCatCmd {
+    char text[32];
+};
+
+esp_err_t cat_queue_raw(const char *cmd)
+{
+    if (!raw_cat_queue || !cmd || !cmd[0]) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    RawCatCmd item = {};
+    std::snprintf(item.text, sizeof(item.text), "%s", cmd);
+    return xQueueSend(raw_cat_queue, &item, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
 static bool on_serial_data(const uint8_t *data, size_t length, void *)
 {
 #if CONFIG_DIGIBRIDGE_TCI_RX
@@ -211,6 +228,9 @@ static bool on_serial_data(const uint8_t *data, size_t length, void *)
         const char c = static_cast<char>(data[i]);
         if (c == ';') {
             reply[used] = '\0';
+            if (!overflow && used >= 3) {
+                icom_lan_on_k3_reply(reply, used);
+            }
 #if CONFIG_DIGIBRIDGE_CAT_ISOLATION_TEST
             if (!overflow && ((used == 13 && reply[0] == 'F' && reply[1] == 'A') ||
                 (used == 3 && ((reply[0] == 'M' && reply[1] == 'D') ||
@@ -325,6 +345,11 @@ extern "C" void app_main()
         ESP_LOGE(TAG, "Cannot create CAT control queue");
         return;
     }
+    raw_cat_queue = xQueueCreate(8, sizeof(RawCatCmd));
+    if (!raw_cat_queue) {
+        ESP_LOGE(TAG, "Cannot create raw CAT queue");
+        return;
+    }
 #else
     ESP_LOGI(TAG, "Receive-only TCI mode: K3 FA; queries, no TX or tuning writes");
 #endif
@@ -418,6 +443,10 @@ extern "C" void app_main()
             TickType_t next_poll = 0;
             TickType_t next_cat_report = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
             uint32_t poll_count = 0;
+            RigType last_rig = digibridge_rig_type();
+            if (last_rig == RigType::RigTBD) {
+                ESP_LOGW(TAG, "Rig profile 'RigTBD' selected; CAT driver not yet implemented (CAT idle)");
+            }
 #if CONFIG_DIGIBRIDGE_CAT_ISOLATION_TEST
             const TickType_t isolation_start = xTaskGetTickCount();
             unsigned last_phase = UINT32_MAX;
@@ -431,6 +460,30 @@ extern "C" void app_main()
 #endif
             while (xQueueReceive(disconnect_queue, &disconnected, 0) != pdTRUE) {
                 tci_tx_watchdog();
+                const RigType cur_rig = digibridge_rig_type();
+                if (cur_rig != last_rig) {
+                    last_rig = cur_rig;
+                    if (cur_rig == RigType::RigTBD) {
+                        ESP_LOGW(TAG, "Rig profile switched to 'RigTBD'; pausing K3 CAT");
+                    } else {
+                        ESP_LOGI(TAG, "Rig profile switched to '%s'; resuming CAT",
+                                 digibridge_rig_name(cur_rig));
+                    }
+                }
+                if (cur_rig == RigType::RigTBD) {
+                    if (raw_cat_queue) {
+                        RawCatCmd discard = {};
+                        while (xQueueReceive(raw_cat_queue, &discard, 0) == pdTRUE) {}
+                    }
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+                    if (control_queue) {
+                        QueuedControl discard = {};
+                        while (xQueueReceive(control_queue, &discard, 0) == pdTRUE) {}
+                    }
+#endif
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                    continue;
+                }
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
                 if (awaiting_tx_reply.load() &&
                     xTaskGetTickCount() - tx_requested_at.load() > pdMS_TO_TICKS(1500)) {
@@ -494,8 +547,14 @@ extern "C" void app_main()
                             receive_sequence = false;
                         }
                     } else {
-                        QueuedControl request = {};
-                        if (xQueueReceive(control_queue, &request, 0) == pdTRUE) {
+                        RawCatCmd raw_cmd = {};
+                        if (raw_cat_queue && xQueueReceive(raw_cat_queue, &raw_cmd, 0) == pdTRUE) {
+                            std::snprintf(sequence, sizeof(sequence), "%s", raw_cmd.text);
+                            sequence_session = 0;
+                            receive_sequence = false;
+                        } else {
+                            QueuedControl request = {};
+                            if (xQueueReceive(control_queue, &request, 0) == pdTRUE) {
                             if (!tci_control_session(request.session) ||
                                 now - request.queued_at > pdMS_TO_TICKS(2000) ||
                                 (request.control.kind == CatControlKind::Ptt &&
@@ -536,18 +595,25 @@ extern "C" void app_main()
                                 sequence_session = request.session;
                                 receive_sequence = false;
                             }
+                            }
                         }
                     }
                 }
-                if (!sequence[0] && !stop_tx.load() && tci_tx_confirm_pending() &&
+                if (!sequence[0] && !stop_tx.load() &&
+                    (tci_tx_confirm_pending() || icom_lan_tx_confirm_pending()) &&
                     now >= next_command) {
                     std::strcpy(sequence, "TQ;");
                     sequence_session = 0;
                     receive_sequence = false;
                 }
-                if (!sequence[0] && now >= next_poll) {
+                if (!sequence[0] && now >= next_poll &&
+                    !tci_tx_confirm_pending() && !icom_lan_tx_confirm_pending()) {
 #if CONFIG_DIGIBRIDGE_TCI_PTT
-                    std::strcpy(sequence, "FA;MD;DT;TQ;");
+                    if (icom_lan_client_active() && (poll_count & 1u) == 0) {
+                        std::strcpy(sequence, "FA;MD;DT;TQ;SQ;PC;SM;AN;AR;FT;");
+                    } else {
+                        std::strcpy(sequence, "FA;MD;DT;TQ;SM;");
+                    }
 #else
                     std::strcpy(sequence, "FA;MD;DT;");
 #endif
