@@ -2181,10 +2181,13 @@ static void set_wifi_bssid_cmd(const char *arg)
         console_printf("Could not save BSSID to NVS: %s\n", esp_err_to_name(save_err));
         return;
     }
-    if (cfg.sta.bssid_set && std::memcmp(cfg.sta.bssid, bssid, 6) == 0) {
+    wifi_ap_record_t ap = {};
+    const bool already_on_ap =
+        (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && std::memcmp(ap.bssid, bssid, 6) == 0);
+    if ((cfg.sta.bssid_set && std::memcmp(cfg.sta.bssid, bssid, 6) == 0) || already_on_ap) {
         wifi_bssid_pinned.store(true);
         std::memset(&cfg, 0, sizeof(cfg));
-        console_printf("Wi-Fi BSSID already pinned to %02x:%02x:%02x:%02x:%02x:%02x (saved).\n",
+        console_printf("Wi-Fi BSSID pinned to %02x:%02x:%02x:%02x:%02x:%02x (saved; already associated with this AP).\n",
                        bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
         return;
     }

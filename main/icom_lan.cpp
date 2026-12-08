@@ -957,13 +957,23 @@ void icom_lan_task(void *) {
 
     for (;;) {
         const uint32_t cur_ip = local_ipv4.load();
-        if (!net_up.load() || !icom_enabled.load()) {
+        if (!icom_enabled.load()) {
             if (client_connected.load() || srv.ctrl.has_peer) {
                 srv.reset_all(cur_ip);
             }
-            if (!icom_enabled.load() && srv.ctrl.sock >= 0) {
+            if (srv.ctrl.sock >= 0) {
                 close_sockets();
                 ESP_LOGI(TAG, "Icom LAN server stopped (protocol disabled)");
+            }
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+        if (!net_up.load()) {
+            // Keep UDP session intact across brief Wi-Fi reassociations;
+            // the 15 s stale timeout resets the session if Wi-Fi stays down.
+            if (srv.ctrl.has_peer && srv.ctrl.last_rx_us > 0 &&
+                (esp_timer_get_time() - srv.ctrl.last_rx_us) > kStaleTimeoutUs) {
+                srv.reset_all(cur_ip);
             }
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
