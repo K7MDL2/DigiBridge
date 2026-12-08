@@ -6,6 +6,58 @@ current overview. Build commands below are run from the repository root;
 profiles under `diagnostics/config` are diagnostics and experiments, not
 production defaults.
 
+## 2026-12-07: PSRAM audio rings, Core 1 UAC 10 ms URBs, Icom LAN (RS-BA1), and `proto`/`rig` controls
+
+* **PSRAM SPSC RX ring & Core 1 UAC 10 ms URBs**: Enabled 8 MB Octal PSRAM on
+  ESP32-S3-DevKitC-1 (`CONFIG_SPIRAM_USE_CAPS_ALLOC=y`), moved the TCI RX audio
+  queue to a 64-slot (`1280 ms`) lock-free SPSC PSRAM ring with coalesced
+  `httpd_queue_work` draining, pinned `uac-host` (prio 12) and `audio_output`
+  (prio 7) to Core 1, and set `CONFIG_UAC_NUM_ISOC_URBS=4` /
+  `CONFIG_UAC_NUM_PACKETS_PER_URB=10` (20 ms DWC2 QTD margin). Eliminated
+  constant-rate ~28 Hz USB TX crackle (`underruns=0`, `starved=0`,
+  `complete_gaps=0..1`, `dropped=0`).
+* **Icom LAN (RS-BA1) UDP server** (`main/icom_lan.h`, `main/icom_lan.cpp`):
+  Emulates an IC-705 (`0xA4`) on UDP `50001`/`50002`/`50003` with 48 kHz 16-bit
+  mono LPCM audio (`768 kbps`, 4× lighter than TCI) and CI-V ↔ Elecraft K3 CAT
+  translation, 6-byte 10 GHz+ BCD frequency encoding, 16-slot PSRAM TX packet
+  queue + 12-block prebuffer, redundant-CAT-write suppression for fast PTT
+  key-down, NVS credentials (`icom auth`), and `< 15 s` Wi-Fi blip session
+  persistence.
+* **Live `proto` & `rig` switching + Web UI / LWIP / Wi-Fi fixes**:
+  - Added live NVS-persisted `proto [tci|icom|both]` and `rig [K3|RigTBD]`
+    commands to both serial console and Web UI (`main/web_ui.cpp`), with `audio`
+    and `status` continuing to work when TCI is disabled.
+  - Raised `CONFIG_LWIP_MAX_SOCKETS=16` in `sdkconfig.defaults` to prevent
+    `httpd_accept_conn` `ENFILE (23)` when Web UI + TCI + Icom LAN run together.
+  - Changed `wifi txpower auto` initial ceiling from `20 dBm` to `14 dBm`
+    (stepping down `14 -> 11 -> 8` on stalls, up to `20 dBm` if RSSI `<= -70 dBm`).
+  - Made `wifi bssid auto` (when already auto) and pinning the already-associated
+    AP clean no-ops, and ensured `apply_live_wifi_config()` always reconnects.
+
+### Current Status Summary (2026-12-07)
+
+* **Icom LAN (CI-V ↔ K3 CAT)**:
+  - **Working**: VFO A/B (`0x03`/`0x05` ↔ `FA`, 5- & 6-byte BCD), Mode/DATA
+    (`0x04`/`0x06`/`0x1A 06` ↔ `MD`/`DT`), PTT (`0x1C 00` ↔ `TX`/`RX`/`TQ`),
+    TUNE (`0x1C 01` ↔ `SWH16`/`RX`), Drive (`0x14 0A` ↔ `PC`), Squelch
+    (`0x14 03` ↔ `SQ`), S-meter (`0x15 02` ↔ `SM`, piecewise K30 scale),
+    ANT1/2 (`0x12` ↔ `AN1`/`AN2`), RX ANT (`0x12` byte 2 ↔ `AR0`/`AR1`), RIT
+    (`0x21`), and bidirectional 48 kHz mono UDP audio.
+  - **Implemented (untested / not yet emitted by SDRoxide)**: RF Gain
+    (`0x14 02` ↔ `RG`), Preamp (`0x16 02` ↔ `PA`), Attenuator (`0x11` ↔ `RA`).
+  - **Handled in SDRoxide software**: Split / repeater offset (`0x0F 00` +
+    software VFO A retune) and Mic Gain (PC audio scaling).
+  - **Not working / not yet implemented**: CTCSS (SDRoxide mixes 67–250 Hz into
+    TX audio rather than sending CI-V `0x16 42`/`0x1B 00`; blocked by K3's
+    ~300 Hz FM HPF — set PL tone on K3) and TX meters `0x15 11/12/13` (PO/SWR/ALC
+    currently return `0`).
+* **TCI v1.9 (WebSocket TCP `50001`)**: RX/TX 48 kHz stereo audio, VFO A, Mode,
+  DATA, and PTT all working (`underruns=0`, `dropped=0`).
+* **Console & Web UI**: `status`, `help`, `log`, `proto`, `rig`, `tci`,
+  `tci port`, `tci disconnect`, `icom`, `icom auth`, `wifi`, `wifi set`,
+  `wifi ip`, `wifi bssid`, `wifi txpower`, `wifi clear`, `audio`, `web`,
+  `web auth`, `web clear`, and `reboot` all working.
+
 ## 2026-12-06: Production layout, `main.cpp` rename, and ESP32-S3-DevKitC-1 board selection
 
 * Renamed the application entry point from `main/usb_diagnostic.cpp` to

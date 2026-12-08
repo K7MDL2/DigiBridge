@@ -55,6 +55,55 @@ I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mob
 
 ---
 
+## Current Status
+
+### Icom LAN (RS-BA1 / CI-V ↔ Elecraft K3 CAT)
+
+| Feature | CI-V ↔ K3 CAT | Status | Notes |
+| --- | --- | --- | --- |
+| **VFO Frequency** | `0x03` / `0x05` ↔ `FA` | Working | 5-byte & 6-byte BCD (up to 10 GHz+); redundant writes skipped |
+| **VFO A ↔ B** | SDRoxide / `0x05` | Working | Verified |
+| **Mode & DATA** | `0x04` / `0x06`, `0x1A 06` ↔ `MD` / `DT` | Working | LSB/USB/AM/CW/FM/DATA-A; redundant writes skipped |
+| **PTT** | `0x1C 00` ↔ `TX;` / `RX;` / `TQ;` | Working | Fast key-down + 40 ms `TQ;` fast-poll |
+| **TUNE** | `0x1C 01` ↔ `SWH16;` / `RX;` | Working | Verified |
+| **Drive (RF Power)** | `0x14 0A` ↔ `PC000`–`PC100` | Working | Redundant writes skipped (no key-down lag) |
+| **Squelch** | `0x14 03` ↔ `SQ000`–`SQ255` | Working | Verified |
+| **S-Meter** | `0x15 02` ↔ `SM;` | Working | Piecewise K30 scale (`0..6→0..120`, `6..15→120..241`) |
+| **ANT 1 / ANT 2** | `0x12 00/01` ↔ `AN1;` / `AN2;` | Working | Verified |
+| **RX ANT** | `0x12 xx 00/01` ↔ `AR0;` / `AR1;` | Working | Verified |
+| **RIT** | `0x21` / SDRoxide | Working | Verified |
+| **RX / TX Audio** | UDP `50003` (48 kHz mono LPCM) | Working | Clean at `14 dBm` (`underruns=0`, `complete_gaps=0`); survives `<15 s` Wi-Fi blips |
+| **RF Gain** | `0x14 02` ↔ `RG000`–`RG255` | Implemented (untested) | Ready in firmware; not yet sent by SDRoxide |
+| **Preamp / ATT** | `0x16 02` ↔ `PA`, `0x11` ↔ `RA` | Implemented (untested) | Ready in firmware; not yet sent by SDRoxide |
+| **Split / Repeater Offset** | `0x0F` ↔ `FT0;` / `FT1;` | Handled in SDRoxide | SDRoxide disables rig split (`0x0F 00`) and retunes VFO A in software on key-down |
+| **Mic Gain** | *(not sent by SDRoxide)* | Handled in SDRoxide | Scaled digitally in SDRoxide; K3 hardware `LINE IN` / `MIC` level remains fixed |
+| **CTCSS Tone** | *(not sent by SDRoxide)* | Not working on K3 | SDRoxide injects 67–250 Hz into TX audio; K3's ~300 Hz FM HPF blocks it (set PL tone on K3) |
+| **TX Meters (PO / SWR / ALC)** | `0x15 11` / `12` / `13` | Not yet implemented | Placeholder `0` replies; can be mapped to K3 TX meter commands |
+
+### TCI v1.9 Server (WebSocket TCP `50001`)
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| **RX / TX 48 kHz Stereo Audio** | Working | 64-slot PSRAM SPSC RX ring + Core 1 UAC 10 ms URBs (`underruns=0`, `dropped=0`) |
+| **VFO A / Mode / DATA / PTT** | Working | Verified with SDRoxide (`144.390`, `14.074`, `7.074 MHz`, FT8 + repeater PTT) |
+
+### Console & Web UI
+
+| Command / Area | Status | Notes |
+| --- | --- | --- |
+| `status`, `help`, `log`, `reboot` | Working | Verified over USB serial and Web UI |
+| `proto [tci\|icom\|both]` | Working | Live switch + NVS saved; Web UI dropdown auto-syncs from `/status` |
+| `rig [K3\|RigTBD]` | Working | Live switch + NVS saved; independent of `proto`; Web UI dropdown included |
+| `tci`, `tci port`, `tci disconnect` | Working | Verified |
+| `icom`, `icom auth` | Working | Credentials saved in NVS (`icom auth` restricted to USB serial) |
+| `wifi`, `wifi set`, `wifi ip`, `wifi clear` | Working | Verified |
+| `wifi txpower <2-20\|auto>` | Working | `auto` starts at `14 dBm` (`14 -> 11 -> 8` on stalls; up to `20` if RSSI `<= -70 dBm`) |
+| `wifi bssid <mac\|auto>` | Working | No-op when already `auto` or pinning the already-associated AP; always reconnects |
+| `audio`, `audio rx`, `audio tx` | Working | Works even when TCI server is disabled (`proto icom`) |
+| `web`, `web auth`, `web clear` | Working | Salted SHA-256 Basic Auth; `CONFIG_LWIP_MAX_SOCKETS=16` prevents `ENFILE (23)` |
+
+---
+
 ## Quick Start
 
 ### Prerequisites
