@@ -1,6 +1,6 @@
 # DigiBridge
 
-DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** and **Icom LAN (RS-BA1)** bridge that connects a **DigiRig Mobile** USB interface (CAT serial + bidirectional 48 kHz audio) to a conventional amateur radio over Wi-Fi.
+DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** and **Icom LAN (RS-BA1)** (aka IcomNet) bridge that connects a **DigiRig Mobile** USB interface (CAT serial + bidirectional 48 kHz audio) to a conventional amateur radio over Wi-Fi.  The radio commands are mapped to IcomNet equivalents.  In this project, the first radio (aka rig) is an Elecraft K3.  So you have TCI <-> K3, routed via Icom compatible protocols.  Other radios can easily be added.
 
 It allows TCI-compatible or Icom LAN-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, antenna/squelch/power/S-meter, and RX/TX audio over a local network without running USB cables to the shack PC.
 
@@ -113,7 +113,7 @@ DigiBridge requires **no USB cables to your shack PC** — all CAT control and 4
 ### 1. SDRoxide over Icom LAN UDP *(Recommended — Verified On-Air)*
 - **DigiBridge**: `proto icom` or `proto both` (UDP `50001`/`50002`/`50003`, emulated IC-705 `0xA4`, default login `digibridge`/`digibridge` — change via USB serial `icom auth`).
 - **SDRoxide**: Add an **Icom LAN (IC-705)** radio pointing to `<digibridge-ip>:50001`, set audio mode to **AF — the radio demodulates** (`48 kHz` mono LPCM = `768 kbps`, 4× lighter than TCI).
-- **Best for**: Lowest Wi-Fi bandwidth and full K3 CAT controls (`ANT1/2`, `RX ANT`, `Squelch`, `Drive`, `S-meter`, `RIT`, `TUNE`, `PTT`).
+- **Best for**: Lowest Wi-Fi bandwidth and many most key K3 CAT controls (`ANT1/2`, `RX ANT`, `Squelch`, `Drive`, `S-meter`, `RIT`, `TUNE`, `PTT`).
 
 ### 2. SDRoxide over TCI v1.9 *(Verified On-Air)*
 - **DigiBridge**: `proto tci` or `proto both` (WebSocket TCP `ws://<digibridge-ip>:50001/`).
