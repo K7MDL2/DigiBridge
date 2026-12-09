@@ -52,6 +52,8 @@ static portMUX_TYPE client_peer_mux = portMUX_INITIALIZER_UNLOCKED;
 static char client_peer[64] = "none";
 static std::atomic<uint32_t> generation{0};
 static std::atomic<uint32_t> frequency{0};
+static std::atomic<uint32_t> vfo_b_frequency{0};
+static std::atomic<bool> split_enabled{false};
 static std::atomic<bool> streaming{false};
 static std::atomic<bool> frequency_pending{false};
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
@@ -62,6 +64,7 @@ static std::atomic<bool> ptt_requested{false};
 static std::atomic<bool> tx_source{false};
 static std::atomic<uint32_t> tx_generation{0};
 static std::atomic<uint32_t> status_revision{0};
+static std::atomic<bool> trx_status_dirty{false};
 static std::atomic<bool> network_up{false};
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
 static std::atomic<bool> chrono_pending{false};
@@ -708,10 +711,11 @@ static void send_frequency_work(void *)
             const char *name = k3_mode_name(mode.load(), data_mode.load());
             const bool cur_tx = transmitting.load();
             const bool ptt_in_flight = (ptt_requested.load() != cur_tx);
+            const bool emit_trx = !ptt_in_flight && trx_status_dirty.exchange(false);
             std::snprintf(text, sizeof(text), "vfo:0,0,%" PRIu32 ";%s%s%s%s"
                           "tx_enable:0,%s;", hz,
                           name ? "modulation:0," : "", name ? name : "", name ? ";" : "",
-                          ptt_in_flight ? "" : (cur_tx ? "trx:0,true;" : "trx:0,false;"),
+                          emit_trx ? (cur_tx ? "trx:0,true;" : "trx:0,false;") : "",
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
                           audio_tx_ready() ? "true" : "false");
 #else
@@ -854,6 +858,7 @@ void tci_rx_ptt(bool on)
         if (!on && ptt_requested.load()) {
             tci_stop_tx();
         }
+        trx_status_dirty.store(true);
         status_revision.fetch_add(1);
         tci_rx_frequency(frequency.load());
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
@@ -1089,11 +1094,35 @@ void tci_tx_audio_consumed(uint32_t frames, uint32_t epoch)
 static esp_err_t on_handshake(httpd_req_t *req)
 {
     const uint32_t hz = frequency.load();
-    if (client_fd.load() >= 0 || hz == 0) {
-        ESP_LOGW(TAG, "TCI connection refused: client already connected or K3 VFO unavailable");
+    if (hz == 0) {
+        ESP_LOGW(TAG, "TCI connection refused: K3 VFO unavailable");
         return ESP_FAIL;
     }
     const int fd = httpd_req_to_sockfd(req);
+    char peer[sizeof(client_peer)];
+    format_peer_addr(fd, peer, sizeof(peer));
+    const int old_fd = client_fd.load();
+    if (old_fd >= 0) {
+        char old_peer[sizeof(client_peer)];
+        get_client_peer(old_peer, sizeof(old_peer));
+        const char *new_colon = std::strchr(peer, ':');
+        const char *old_colon = std::strchr(old_peer, ':');
+        const size_t new_ip_len = new_colon ? static_cast<size_t>(new_colon - peer) : std::strlen(peer);
+        const size_t old_ip_len = old_colon ? static_cast<size_t>(old_colon - old_peer) : std::strlen(old_peer);
+        const bool same_host = (new_ip_len > 0 && new_ip_len == old_ip_len &&
+                                std::strncmp(peer, old_peer, new_ip_len) == 0);
+        const bool idle_rx =
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+            !ptt_requested.load();
+#else
+            true;
+#endif
+        if (!same_host || !idle_rx) {
+            ESP_LOGW(TAG, "TCI connection refused: client %s already connected", old_peer);
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "TCI client %s replacing previous session %s", peer, old_peer);
+    }
     const int no_delay = 1;
     if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) != 0) {
         ESP_LOGE(TAG, "Cannot disable TCP coalescing for TCI client");
@@ -1106,26 +1135,29 @@ static esp_err_t on_handshake(httpd_req_t *req)
         return receive_err;
     }
 #endif
-    char peer[sizeof(client_peer)];
-    format_peer_addr(fd, peer, sizeof(peer));
     client_fd.store(fd);
     set_client_peer(peer);
+    if (old_fd >= 0 && old_fd != fd) {
+        httpd_sess_trigger_close(req->handle, old_fd);
+    }
     wifi_tx_power_reset.store(true);
     generation.fetch_add(1);
     streaming.store(false);
     audio_drops.store(0);
     char burst[640];
+    const uint32_t vfo_b_hz = vfo_b_frequency.load() ? vfo_b_frequency.load() : hz;
     std::snprintf(burst, sizeof(burst),
                   "protocol:ExpertSDR3,1.9;device:DigiBridge;receive_only:%s;"
                   "trx_count:1;channels_count:1;audio_samplerate:48000;"
                   "audio_stream_sample_type:float32;audio_stream_channels:2;"
-                  "vfo:0,0,%" PRIu32 ";rx_enable:0,true;tx_enable:0,%s;"
+                  "vfo:0,0,%" PRIu32 ";vfo:0,1,%" PRIu32 ";split_enable:0,%s;"
+                  "rx_enable:0,true;tx_enable:0,%s;"
                   "trx:0,%s;%s%s%sstart;ready;",
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
 #if CONFIG_DIGIBRIDGE_TCI_PTT
-                  "false", hz,
+                  "false", hz, vfo_b_hz, split_enabled.load() ? "true" : "false",
 #else
-                  "true", hz,
+                  "true", hz, vfo_b_hz, "false",
 #endif
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
                   audio_tx_ready() ? "true" : "false",
@@ -1141,7 +1173,7 @@ static esp_err_t on_handshake(httpd_req_t *req)
                   mode.load() ? k3_mode_name(mode.load(), data_mode.load()) : "",
                   mode.load() ? ";" : "");
 #else
-                  "true", hz, "false", "false", "", "", "");
+                  "true", hz, vfo_b_hz, "false", "false", "false", "", "", "");
 #endif
     httpd_ws_frame_t frame = {};
     frame.type = HTTPD_WS_TYPE_TEXT;
@@ -1319,10 +1351,56 @@ static esp_err_t on_message(httpd_req_t *req)
             response = "audio_start:0;";
         } else if (std::strcmp(cmd, "audio_stop:0") == 0) {
             streaming.store(false);
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+            if (ptt_requested.load() || transmitting.load()) {
+                tci_stop_tx();
+            }
+#else
             tci_stop_tx();
+#endif
             response = "audio_stop:0;";
         } else if (std::strcmp(cmd, "rx_enable:0,true") == 0) {
             response = "rx_enable:0,true;";
+        } else if (std::strcmp(cmd, "split_enable:0") == 0) {
+            response = split_enabled.load() ? "split_enable:0,true;" : "split_enable:0,false;";
+        } else if (std::strcmp(cmd, "split_enable:0,true") == 0 ||
+                   std::strcmp(cmd, "split_enable:0,false") == 0) {
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+            const bool want_split = (cmd[15] == 't');
+            if (want_split != split_enabled.exchange(want_split)) {
+                cat_queue_raw(want_split ? "FT1;FT;" : "FT0;FT;");
+                ESP_LOGI(TAG, "TCI requested K3 split %s", want_split ? "ON" : "OFF");
+            }
+            response = want_split ? "split_enable:0,true;" : "split_enable:0,false;";
+#else
+            response = "split_enable:0,false;";
+#endif
+        } else if (std::strcmp(cmd, "vfo:0,1") == 0 ||
+                   std::strncmp(cmd, "vfo:0,1,", 8) == 0) {
+            char vfo_b_reply[48];
+            uint32_t b_hz = vfo_b_frequency.load();
+            if (b_hz == 0) b_hz = frequency.load();
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+            if (cmd[7] == ',') {
+                uint32_t parsed_hz = 0;
+                if (!parse_decimal(cmd + 8, parsed_hz) || parsed_hz == 0) {
+                    ESP_LOGW(TAG, "Invalid TCI VFO B frequency: %s", cmd);
+                    return ESP_FAIL;
+                }
+                if (parsed_hz != vfo_b_frequency.exchange(parsed_hz)) {
+                    char cat[32];
+                    std::snprintf(cat, sizeof(cat), "FB%011" PRIu32 ";", parsed_hz);
+                    cat_queue_raw(cat);
+                    ESP_LOGI(TAG, "TCI requested VFO B %" PRIu32 " Hz", parsed_hz);
+                }
+                b_hz = parsed_hz;
+            }
+#endif
+            std::snprintf(vfo_b_reply, sizeof(vfo_b_reply), "vfo:0,1,%" PRIu32 ";", b_hz);
+            err = send_text(req->handle, httpd_req_to_sockfd(req), vfo_b_reply);
+            if (err != ESP_OK) {
+                return err;
+            }
         } else if (std::strncmp(cmd, "trx:", 4) == 0 ||
                    std::strncmp(cmd, "vfo:", 4) == 0 ||
                    std::strncmp(cmd, "modulation:", 11) == 0) {
@@ -1360,13 +1438,18 @@ static esp_err_t on_message(httpd_req_t *req)
             const uint32_t session = tci_session();
             const uint32_t tx_epoch = tci_tx_generation();
             if (control.kind == CatControlKind::Query) {
+                if (std::strncmp(cmd, "trx:", 4) == 0) {
+                    trx_status_dirty.store(true);
+                }
                 tci_audio_status();
                 err = ESP_OK;
-#if !CONFIG_DIGIBRIDGE_TCI_PTT
             } else if (control.kind == CatControlKind::Ptt && !control.value) {
+                if (ptt_requested.load() || transmitting.load()) {
+                    err = cat_queue_control(control, session);
+                } else {
+                    err = ESP_OK;
+                }
                 response = "trx:0,false;";
-                err = ESP_OK;
-#endif
             } else {
                 err = cat_queue_control(control, session);
             }
