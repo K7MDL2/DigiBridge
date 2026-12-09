@@ -113,7 +113,7 @@ DigiBridge requires **no USB cables to your shack PC** — all CAT control and 4
 ### 1. SDRoxide over Icom LAN UDP *(Recommended — Verified On-Air)*
 - **DigiBridge**: `proto icom` or `proto both` (UDP `50001`/`50002`/`50003`, emulated IC-705 `0xA4`, default login `digibridge`/`digibridge` — change via USB serial `icom auth`).
 - **SDRoxide**: Add an **Icom LAN (IC-705)** radio pointing to `<digibridge-ip>:50001`, set audio mode to **AF — the radio demodulates** (`48 kHz` mono LPCM = `768 kbps`, 4× lighter than TCI).
-- **Best for**: Lowest Wi-Fi bandwidth and full K3 CAT controls (`ANT1/2`, `RX ANT`, `Squelch`, `Drive`, `S-meter`, `RIT`, `TUNE`, `PTT`).
+- **Best for**: Lowest Wi-Fi bandwidth and many most key K3 CAT controls (`ANT1/2`, `RX ANT`, `Squelch`, `Drive`, `S-meter`, `RIT`, `TUNE`, `PTT`).
 
 ### 2. SDRoxide over TCI v1.9 *(Verified On-Air)*
 - **DigiBridge**: `proto tci` or `proto both` (WebSocket TCP `ws://<digibridge-ip>:50001/`).
