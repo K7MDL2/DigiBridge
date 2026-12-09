@@ -99,10 +99,13 @@ int main()
         assert(!parse_tci_control(bad, control));
     }
     assert(parse_tci_control("trx:0,true,tci", control) && control.value && control.tci_audio);
+    assert(parse_tci_control("trx:0,true,mic", control) && control.value && !control.tci_audio);
     assert(parse_tci_control("trx:0,true", control) && control.value && !control.tci_audio);
     assert(parse_tci_control("trx:0,false", control) && !control.value);
+    assert(parse_tci_control("trx:0,false,tci", control) && !control.value);
+    assert(parse_tci_control("trx:0,false,mic", control) && !control.value);
     assert(!parse_tci_control("trx:1,true,tci", control));
-    assert(!parse_tci_control("trx:0,false,tci", control));
+    assert(!parse_tci_control("trx:0,false,junk", control));
     assert(!parse_tci_control("trx:0,true,junk", control));
 
     uint8_t pcm[8192] = {};

@@ -706,10 +706,12 @@ static void send_frequency_work(void *)
             char text[160];
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
             const char *name = k3_mode_name(mode.load(), data_mode.load());
-            std::snprintf(text, sizeof(text), "vfo:0,0,%" PRIu32 ";%s%s%s"
-                          "trx:0,%s;tx_enable:0,%s;", hz,
+            const bool cur_tx = transmitting.load();
+            const bool ptt_in_flight = (ptt_requested.load() != cur_tx);
+            std::snprintf(text, sizeof(text), "vfo:0,0,%" PRIu32 ";%s%s%s%s"
+                          "tx_enable:0,%s;", hz,
                           name ? "modulation:0," : "", name ? name : "", name ? ";" : "",
-                          transmitting.load() ? "true" : "false",
+                          ptt_in_flight ? "" : (cur_tx ? "trx:0,true;" : "trx:0,false;"),
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
                           audio_tx_ready() ? "true" : "false");
 #else

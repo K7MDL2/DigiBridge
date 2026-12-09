@@ -125,11 +125,14 @@ inline bool parse_tci_control(const char *text, CatControl &control)
         return false;
     }
     control.kind = CatControlKind::Ptt;
-    if (std::strcmp(text, "trx:0,false") == 0) {
+    if (std::strcmp(text, "trx:0,false") == 0 ||
+        std::strcmp(text, "trx:0,false,tci") == 0 ||
+        std::strcmp(text, "trx:0,false,mic") == 0) {
         return true;
     }
     if (std::strcmp(text, "trx:0,true") == 0 ||
-        std::strcmp(text, "trx:0,true,tci") == 0) {
+        std::strcmp(text, "trx:0,true,tci") == 0 ||
+        std::strcmp(text, "trx:0,true,mic") == 0) {
         control.value = 1;
         control.tci_audio = std::strcmp(text, "trx:0,true,tci") == 0;
         return true;
