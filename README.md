@@ -1,8 +1,8 @@
 # DigiBridge
 
-DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** and **Icom LAN (RS-BA1)** (aka IcomNet) bridge that connects a **DigiRig Mobile** USB interface (CAT serial + bidirectional 48 kHz audio) to a conventional amateur radio over Wi-Fi.  The radio commands are mapped to IcomNet equivalents.  IN this project, the first radio (aka rig) is an Elecraft K3.  So you have TCI <-> K3, routed via Icom compatible protocols.  Other radios can easily be added.
+DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** and **Icom LAN (RS-BA1)** (aka IcomNet) bridge that connects a **DigiRig Mobile** USB interface (CAT serial + bidirectional 48 kHz audio) to a conventional amateur radio over Wi-Fi.  The radio commands are mapped to IcomNet equivalents.  In this project, the first radio (aka rig) is an Elecraft K3.  So you have TCI <-> K3, routed via Icom compatible protocols.  Other radios can easily be added.
 
-It allows TCI-compatible or Icom LAN-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, antenna/squelch/power/S-meter, and RX/TX audio over a local network without running USB ca bles to the shack PC.
+It allows TCI-compatible or Icom LAN-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, antenna/squelch/power/S-meter, and RX/TX audio over a local network without running USB cables to the shack PC.
 
 This works for an Elecraft K3 today, with a `rig` console selector (`K3` / `RigTBD`) in place so additional radios can be added cleanly.
 
