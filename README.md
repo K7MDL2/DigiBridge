@@ -12,6 +12,36 @@ This is tested with SDROxide.  I plan to test with other TCI client-enabled apps
 
 I have a related project https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge that is a TCI client itself for the purpose of bridging a Xiegu GPA-100 HF amplifier via BLE (aka Bluetooth) to a TCI server enabled radio for band-following and PTT over BT and/or GPIO PTT.  It also provides optional Band and PTT breakout with configurable patterns with console and web page administration.  I may integrate the web and GPIO features in this project.  For now I have an external band decoder on my K3 radios handling things so I do not need it today.  It would be easy to add.  If you have a particular need, open an issue to request a feature idea.  There is also a Discussions area open.
 
+This project was born from the desire to use sdroxide or WSJT-X with a pair of Elecraft K3 rigs on more than 1 computer. Since they are non-networked like most radios in existance today, using analog audio and RS232 interfaces, they are tied to a single computer.  I run the same programs on both Windows and Linux computers side-by-side for daily radio operating and for SDR app testing and development.  Hard to do if I have to keep switching radio hardware back and forth all day between multiple computers.  
+
+So I built a TCI interface.  TCI has several control ,iitations so IcomNet with mapping to the K3 was a better solution and was quick to add.  But now have to add more rig support and that will be time consuming, and likely result in high support for oddities that will certainly arise.  Look at hamlib history. hamlib is working on network audio transport but it is not available today.
+
+After letting thge above experience soak in, I think I have a better path in mind.  
+
+Current status
+The released DigiBridge is an ESP32-S3 TCI and Icom LAN bridge, primarily for a K3 and DigiRig. USB/IP and ESP32-P4 support are not implemented yet.
+
+Proposed next version
+
+An ordered Waveshare ESP32-P4-WIFI6-POE-ETH module would sit near the radio connected to a DigiRIg Mobile as before.  This converts analog and serial for many types of radios. The CPU board has USB OTG 2.0 support with a Type A USB socket and proper current limiting, a USB C programming/debugging connector, Wifi6 and BLE 5, and wired ethernet for the most reliable connections with lowest latency.  The WiFi and BLE are offloaded on a ESP32-C6 module.  The P4 is also faster than the S3.  
+````
+PC applications ↔ USB/IP client ↔ Ethernet ↔ DigiBridge ↔ USB ↔ DigiRig ↔ Radio
+````
+The goal is for Windows or Linux applications to use the DigiRig’s serial and audio interfaces as if they were connected locally. USB/IP would be user-selected and exclusive of the existing TCI/Icom LAN server modes. Retaining those servers is no longer a priority.  USB/IP should be native to most versions of Windows and Linux.
+
+Rig-local features
+- Band decoder: configurable per-band outputs for amplifiers, transverters, antenna switches and other equipment.
+- PTT breakout: hardware PTT input from the radio routed to one or more configurable outputs. DigiRig RTS/DTR could also be a source when the PC software uses those lines.
+- Band information: source still needs a decision. Passive CAT observation requires rig-specific parsing and configuration; an optional TCI client is possible but cannot be assumed available. Since only freyuency and PTT are needed, it is reasonable to build a parser that can snoop the USB coms and coer 95% of CAT-enabled radios as measured by hamlib rig coverage.
+- GPA-100 BLE: a possible later addition, subject to confirming hardware and software support.
+- Virtual USB/IP devices: a possible future way to expose GPIO or other functions to the PC, not yet designed or tested.
+
+Operator controls, paddles and a MIDI console are better placed near the PC rather than on the radio-side bridge.
+
+Development is not expected to be difficult, there are already ESP32-P4 open source projects for USB/IP.  
+
+I see the next release of DigiBridge transitioning to USB/IP and possibly retain the TCI server and add a TCI client, both would be configured option.  It is possible to add virtual USB to emulate USB HID relays, add MIDI if ever needed.  A USB powered hub can expand remote USB device coverage so you could plug in a USB HID relay board.
+
 I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mobile are products of [digirig.net](https://digirig.net/).
 
 I am not affiliated with, endorsed by, or sponsored by Icom Incorporated (or Elecraft, Inc.). Icom, IC-705, CI-V, and RS-BA1 are trademarks or registered trademarks of Icom Incorporated; Elecraft and K3 are trademarks of Elecraft, Inc. All product names remain the property of their respective owners. DigiBridge's network and CAT protocol implementations are clean-room implementations following published programming guides and open protocol specifications.
