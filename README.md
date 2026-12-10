@@ -14,7 +14,7 @@ I have a related project https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge that is a
 
 This project was born from the desire to use sdroxide or WSJT-X with a pair of Elecraft K3 rigs on more than 1 computer. Since they are non-networked like most radios in existance today, using analog audio and RS232 interfaces, they are tied to a single computer.  I run the same programs on both Windows and Linux computers side-by-side for daily radio operating and for SDR app testing and development.  Hard to do if I have to keep switching radio hardware back and forth all day between multiple computers.  
 
-So I built a TCI interface.  TCI has several control ,iitations so IcomNet with mapping to the K3 was a better solution and was quick to add.  But now have to add more rig support and that will be time consuming, and likely result in high support for oddities that will certainly arise.  Look at hamlib history. hamlib is working on network audio transport but it is not available today.
+So I built a TCI interface.  TCI has several controls limitations (it was built for SDRs) so IcomNet with mapping to the K3 was a better solution and was quick to add.  But now have to add more rig support and that will be time consuming, and likely result in high support for oddities that will certainly arise.  Look at hamlib history. hamlib is working on network audio transport but it is not available today.
 
 After letting thge above experience soak in, I think I have a better path in mind.  
 
