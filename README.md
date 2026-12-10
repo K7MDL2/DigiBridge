@@ -14,16 +14,17 @@ I have a related project https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge that is a
 
 This project was born from the desire to use sdroxide or WSJT-X with a pair of Elecraft K3 rigs on more than 1 computer. Since they are non-networked like most radios in existance today, using analog audio and RS232 interfaces, they are tied to a single computer.  I run the same programs on both Windows and Linux computers side-by-side for daily radio operating and for SDR app testing and development.  Hard to do if I have to keep switching radio hardware back and forth all day between multiple computers.  
 
-So I built a TCI interface.  TCI has several controls limitations (it was built for SDRs) so IcomNet with mapping to the K3 was a better solution and was quick to add.  But now have to add more rig support and that will be time consuming, and likely result in high support for oddities that will certainly arise.  Look at hamlib history. hamlib is working on network audio transport but it is not available today.
+So I built a TCI interface.  TCI has several controls limitations - it was built for SDRs were most everything is done in the app. IcomNet with mapping to the K3 was a better solution and was quick to add.  But now have to add more rig support and that will be time consuming, and likely result in high support for oddities that will certainly arise.  Look at hamlib history. hamlib is working on network audio transport but it is not available today.
 
-After letting thge above experience soak in, I think I have a better path in mind.  
+After letting the above experience soak in, I think I have a better path in mind.  
 
 Current status
+
 The released DigiBridge is an ESP32-S3 TCI and Icom LAN bridge, primarily for a K3 and DigiRig. USB/IP and ESP32-P4 support are not implemented yet.
 
 Proposed next version
 
-An ordered Waveshare ESP32-P4-WIFI6-POE-ETH module would sit near the radio connected to a DigiRIg Mobile as before.  This converts analog and serial for many types of radios. The CPU board has USB OTG 2.0 support with a Type A USB socket and proper current limiting, a USB C programming/debugging connector, Wifi6 and BLE 5, and wired ethernet for the most reliable connections with lowest latency.  The WiFi and BLE are offloaded on a ESP32-C6 module.  The P4 is also faster than the S3.  
+A Waveshare ESP32-P4-WIFI6-POE-ETH module sits near the radio connected to a DigiRig Mobile as before.  This converts analog and serial for many types of radios. The CPU board has USB OTG 2.0 support with a Type A USB socket and proper current limiting, a USB C programming/debugging connector, Wifi6, BLE 5, and wired ethernet for the most reliable connections with lowest latency.  The WiFi and BLE are offloaded on a ESP32-C6 module.  The P4 is also faster than the S3.  
 ````
 PC applications ↔ USB/IP client ↔ Ethernet ↔ DigiBridge ↔ USB ↔ DigiRig ↔ Radio
 ````
@@ -40,7 +41,7 @@ Operator controls, paddles and a MIDI console are better placed near the PC rath
 
 Development is not expected to be difficult, there are already ESP32-P4 open source projects for USB/IP.  
 
-I see the next release of DigiBridge transitioning to USB/IP and possibly retain the TCI server and add a TCI client, both would be configured option.  It is possible to add virtual USB to emulate USB HID relays, add MIDI if ever needed.  A USB powered hub can expand remote USB device coverage so you could plug in a USB HID relay board.
+In summary, I see the next release of DigiBridge transitioning to USB/IP and possibly retain the TCI server and add a TCI client, both would be configured option.  The details of each rig operation is left to the control propgram that already well understand each rig type.  It is possible to emulate USB HID relays and add MIDI if ever needed.  A USB powered hub can expand remote USB device coverage so you could plug in a USB HID relay board.
 
 I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mobile are products of [digirig.net](https://digirig.net/).
 
