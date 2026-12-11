@@ -329,8 +329,15 @@ static void usb_events(void *)
     }
 }
 
+#if CONFIG_DIGIBRIDGE_USBIP
+void start_usbip_mode();
+#endif
+
 extern "C" void app_main()
 {
+#if CONFIG_DIGIBRIDGE_USBIP
+    start_usbip_mode();
+#else
 #if CONFIG_DIGIBRIDGE_TCI_RX
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL
     ESP_LOGI(TAG, "TCI K3 tuning/mode enabled; CAT polling every %" PRIu32 " ms; PTT %s",
@@ -367,6 +374,10 @@ extern "C" void app_main()
 
     usb_host_config_t host_config = {};
     host_config.intr_flags = ESP_INTR_FLAG_LEVEL1;
+#if CONFIG_DIGIBRIDGE_BOARD_ESP32_P4_WIFI6_POE_ETH
+    host_config.fsls_only = true;
+    ESP_LOGI(TAG, "USB host forced to full/low speed for DigiRig hub compatibility");
+#endif
     ESP_ERROR_CHECK(usb_host_install(&host_config));
     ESP_ERROR_CHECK(cdc_acm_host_install(nullptr));
     ESP_ERROR_CHECK(cdc_acm_host_register_new_dev_callback(on_new_device));
@@ -713,4 +724,5 @@ extern "C" void app_main()
         }
 #endif
     }
+#endif
 }

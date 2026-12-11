@@ -9,3 +9,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 if(CONFIG_DIGIBRIDGE_TCI_TX_AUDIO)
     include(diagnostics/usb/uac_tx_diagnostics.cmake)
 endif()
+
+if(CONFIG_DIGIBRIDGE_USBIP)
+    include(cmake/usbip_english_logs.cmake)
+    include(cmake/usbip_endpoint_type.cmake)
+endif()

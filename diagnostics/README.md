@@ -84,6 +84,16 @@ Remove-Item -LiteralPath "$env:TEMP\digibridge-timing-test.exe"
 Both modes must pass: nine cases without submission tracing and ten with it.
 These tests require no ESP32, serial connection or RF operation.
 
+After building the P4 USB/IP profile, test the generated adapter's endpoint
+cache with a host C++20 compiler (`g++` or `clang++`) available:
+
+```powershell
+cmake -DUSBIP_BUILD_DIR="$PWD\build-p4-usbip" -DIDF_PATH="D:\esp-idf\digibridge-release-v6.1\release-v6.1\esp-idf" -P diagnostics\tests\usbip_endpoint_type_test.cmake
+```
+
+This checks ISO synchronization/usage flags without changing ordinary
+control, bulk, or interrupt endpoints. Adjust the ESP-IDF path as needed.
+
 For firmware validation in VS Code, use the ESP-IDF extension's Build command.
 Select an isolated `idf.buildPath`, `idf.sdkconfigFilePath` and
 `idf.sdkconfigDefaults`; do not implicitly reuse another board's configuration.

@@ -1,4 +1,11 @@
 build/
+build-p4/
+build-p4-release/
+build-p4-usbip/
+sdkconfig.p4.generated
+sdkconfig.p4.generated.old
+sdkconfig.p4-usbip.generated
+sdkconfig.p4-usbip.generated.old
 build-otg/
 build-k3/
 build-tci/

@@ -57,6 +57,16 @@ inline void board_init_usb_host(const char *tag) {
              kBoardName);
 }
 
+#elif CONFIG_DIGIBRIDGE_BOARD_ESP32_P4_WIFI6_POE_ETH
+
+inline constexpr const char *kBoardName = "ESP32-P4-WIFI6-POE-ETH";
+inline constexpr bool kBoardHasUsbHostPowerControl = false;
+
+inline void board_init_usb_host(const char *tag) {
+    ESP_LOGI(tag, "Board: %s; USB-A host, USB-C UART console; verify host VBUS supply",
+             kBoardName);
+}
+
 #else
 #error "No DigiBridge target board selected in menuconfig (DigiBridge -> Target board)"
 #endif

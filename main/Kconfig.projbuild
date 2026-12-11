@@ -2,12 +2,14 @@ menu "DigiBridge"
 
 choice DIGIBRIDGE_BOARD
     prompt "Target board"
+    default DIGIBRIDGE_BOARD_ESP32_P4_WIFI6_POE_ETH if IDF_TARGET_ESP32P4
     default DIGIBRIDGE_BOARD_ESP32_S3_DEVKITC_1
     help
-        Select the ESP32-S3 board hardware configuration.
+        Select the board hardware configuration.
 
 config DIGIBRIDGE_BOARD_ESP32_S3_DEVKITC_1
     bool "ESP32-S3-DevKitC-1"
+    depends on IDF_TARGET_ESP32S3
     help
         Stock ESP32-S3-DevKitC-1 board. Native USB host runs directly on
         GPIO19/GPIO20 without USB-OTG board mux or power-switch GPIOs;
@@ -15,16 +17,42 @@ config DIGIBRIDGE_BOARD_ESP32_S3_DEVKITC_1
 
 config DIGIBRIDGE_ESP32_S3_USB_OTG
     bool "ESP32-S3-USB-OTG"
+    depends on IDF_TARGET_ESP32S3
     help
         Switch the board's USB data lines to its host port (GPIO12/13/17/18)
         and enable the current-limited host power supply from the USB_DEV
         connector. This must not be used with a competing host-port power
         source.
 
+config DIGIBRIDGE_BOARD_ESP32_P4_WIFI6_POE_ETH
+    bool "Waveshare ESP32-P4-WIFI6-POE-ETH"
+    depends on IDF_TARGET_ESP32P4
+    help
+        Waveshare board with USB-A host, IP101 Ethernet, and ESP32-C6
+        Wi-Fi coprocessor.
+
 endchoice
+
+config DIGIBRIDGE_P4_ETHERNET
+    bool "Use wired Ethernet instead of Wi-Fi"
+    depends on DIGIBRIDGE_BOARD_ESP32_P4_WIFI6_POE_ETH
+    default y
+    help
+        Use the board's IP101 Ethernet interface with DHCP. Wi-Fi is not
+        initialized; its saved settings are retained for future use.
+
+config DIGIBRIDGE_USBIP
+    bool "USB/IP physical device forwarding (experimental)"
+    depends on DIGIBRIDGE_P4_ETHERNET
+    default n
+    help
+        Forward USB devices over Ethernet instead of running TCI, Icom LAN,
+        or local USB class drivers. USB/IP does not provide authentication
+        or the local CAT/PTT watchdog. Use a trusted network and inhibit RF.
 
 config DIGIBRIDGE_TCI_RX
     bool "Enable TCI server and receive audio"
+    depends on !DIGIBRIDGE_USBIP
     default n
     select DIGIBRIDGE_AUDIO_RX_TEST
     help

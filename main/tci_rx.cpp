@@ -32,6 +32,10 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#if CONFIG_DIGIBRIDGE_P4_ETHERNET
+#include "esp_eth.h"
+#include "ethernet_network.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -41,6 +45,11 @@
 #include "nvs_flash.h"
 
 static const char *TAG = "tci_rx";
+#if CONFIG_DIGIBRIDGE_P4_ETHERNET
+static constexpr bool kUseEthernet = true;
+#else
+static constexpr bool kUseEthernet = false;
+#endif
 static constexpr uint16_t kDefaultTciServerPort = 50001;
 static std::atomic<uint16_t> tci_server_port{kDefaultTciServerPort};
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
@@ -629,8 +638,6 @@ void tci_rx_audio(const uint8_t *pcm, size_t length)
         const uint32_t send_us = interval_send_us.exchange(0);
         const uint32_t send_max = max_send_us.exchange(0);
         const uint32_t queue_max = max_queue_us.exchange(0);
-        wifi_ap_record_t ap = {};
-        const esp_err_t wifi_err = esp_wifi_sta_get_ap_info(&ap);
         char peer[sizeof(client_peer)];
         get_client_peer(peer, sizeof(peer));
         const uint32_t avg_send_ms = sends ? send_us / sends / 1000 : 0;
@@ -645,11 +652,15 @@ void tci_rx_audio(const uint8_t *pcm, size_t length)
                  " max=%" PRIu32 " ms; queue max=%" PRIu32 " ms; muted=%" PRIu32 " frames",
                  peer, captured, sent, dropped, avg_send_ms,
                  max_send_ms, max_queue_ms, muted);
-        if (wifi_err == ESP_OK) {
-            ESP_LOGI(TAG, "Wi-Fi RSSI: %d dBm", ap.rssi);
-            maybe_adjust_wifi_tx_power(captured, dropped, avg_send_ms, max_send_ms, ap.rssi);
-        } else {
-            ESP_LOGW(TAG, "Wi-Fi link status unavailable: %s", esp_err_to_name(wifi_err));
+        if (!kUseEthernet) {
+            wifi_ap_record_t ap = {};
+            const esp_err_t wifi_err = esp_wifi_sta_get_ap_info(&ap);
+            if (wifi_err == ESP_OK) {
+                ESP_LOGI(TAG, "Wi-Fi RSSI: %d dBm", ap.rssi);
+                maybe_adjust_wifi_tx_power(captured, dropped, avg_send_ms, max_send_ms, ap.rssi);
+            } else {
+                ESP_LOGW(TAG, "Wi-Fi link status unavailable: %s", esp_err_to_name(wifi_err));
+            }
         }
         next_report = now + 10000000;
     }
@@ -1688,9 +1699,14 @@ static void print_tci_status()
     } else {
         console_printf("K3 VFO unavailable; new TCI connections will be refused.\n");
     }
-    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey(
+#if CONFIG_DIGIBRIDGE_P4_ETHERNET
+        "ETH_DEF");
+#else
+        "WIFI_STA_DEF");
+#endif
     if (!netif) {
-        console_printf("Cannot find Wi-Fi station interface for TCI status.\n");
+        console_printf("Cannot find network interface for TCI status.\n");
         return;
     }
     esp_netif_ip_info_t info = {};
@@ -1700,7 +1716,7 @@ static void print_tci_status()
         return;
     }
     if (!esp_netif_is_netif_up(netif) || info.ip.addr == 0) {
-        console_printf("TCI endpoint unavailable: Wi-Fi has no active IPv4 address.\n");
+        console_printf("TCI endpoint unavailable: network has no active IPv4 address.\n");
         return;
     }
     console_printf("TCI endpoint: ws://" IPSTR ":%u/\n", IP2STR(&info.ip), tci_server_port.load());
@@ -2297,6 +2313,18 @@ static void set_wifi_bssid_cmd(const char *arg)
 
 static void print_wifi_status()
 {
+    if (kUseEthernet) {
+        esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
+        esp_netif_ip_info_t info = {};
+        if (netif && esp_netif_is_netif_up(netif) &&
+            esp_netif_get_ip_info(netif, &info) == ESP_OK && info.ip.addr != 0) {
+            console_printf("Ethernet (DHCP): " IPSTR "\n", IP2STR(&info.ip));
+        } else {
+            console_printf("Ethernet: no active IPv4 address.\n");
+        }
+        console_printf("Wi-Fi is disabled; saved settings are retained.\n");
+        return;
+    }
     wifi_ap_record_t ap = {};
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         console_printf("Wi-Fi SSID: %s; BSSID: %02x:%02x:%02x:%02x:%02x:%02x (%s); ch: %u; RSSI: %d dBm.\n",
@@ -2320,12 +2348,14 @@ static void print_wifi_status()
     }
     int8_t qdbm = 0;
     if (esp_wifi_get_max_tx_power(&qdbm) == ESP_OK) {
-        console_printf("Wi-Fi max TX power: %d.%02d dBm (%s; raw=%d quarter-dBm; PHY cap=%d dBm).\n",
+        console_printf("Wi-Fi max TX power: %d.%02d dBm (%s; raw=%d quarter-dBm).\n",
                        qdbm / 4, (qdbm % 4) * 25,
                        wifi_tx_power_auto.load() ? "auto" : "manual, saved",
-                       qdbm, CONFIG_ESP_PHY_MAX_WIFI_TX_POWER);
+                       qdbm);
     }
+#if CONFIG_IDF_TARGET_ESP32S3
     console_printf("Note: ESP32-S3 has no software Wi-Fi RX attenuation control (internal AGC only).\n");
+#endif
 }
 
 static void set_wifi_tx_power_cmd(const char *arg)
@@ -2457,7 +2487,7 @@ static void print_console_help()
     console_printf(
         "--- DigiBridge Console Help ---\n"
         "  help | ?                    Show this help menu\n"
-        "  status                      Show rolled-up system, Wi-Fi, TCI, and audio status\n"
+        "  status                      Show system, network, TCI, and audio status\n"
         "  log [off|error|warn|tci|info]\n"
         "                              Show or set log output (current: %s)\n"
         "                              off=none, error=errors, warn=warnings+errors,\n"
@@ -2469,7 +2499,7 @@ static void print_console_help()
         "  rig [K3|RigTBD]             Show or switch rig CAT profile (current: %s)\n"
         "  icom                        Show Icom LAN (IC-705) server status\n"
         "  icom auth                   Set/save Icom LAN username/password (USB serial only)\n"
-        "  wifi                        Show AP SSID, BSSID, channel, RSSI, IP, TX power\n"
+        "  wifi                        Show Wi-Fi status (disabled in Ethernet mode)\n"
         "  wifi set                    Change/save Wi-Fi SSID and password live (USB serial only)\n"
         "  wifi ip <ip> [mask] [gw]    Set/save static IPv4 (or 'wifi ip dhcp')\n"
         "  wifi bssid <mac|auto>       Pin/save AP BSSID (aa:bb:cc:dd:ee:ff) or auto\n"
@@ -2723,6 +2753,11 @@ static void execute_console_command(const char *raw_command, SemaphoreHandle_t d
         disconnect_tci_client();
         return;
     }
+    if (kUseEthernet &&
+        (std::strcmp(command, "wifi") == 0 || std::strncmp(command, "wifi ", 5) == 0)) {
+        print_wifi_status();
+        return;
+    }
     if (std::strcmp(command, "wifi") == 0) {
         print_wifi_status();
         return;
@@ -2851,6 +2886,37 @@ void tci_console_exec(const char *, char *reply, size_t reply_size)
 }
 #endif
 
+static void network_disconnected()
+{
+    icom_lan_set_network_up(false, 0);
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    network_up.store(false);
+    generation.fetch_add(1);
+#endif
+    tci_stop_tx();
+    icom_lan_stop_tx();
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    const int fd = client_fd.load();
+    if (fd >= 0) {
+        httpd_sess_trigger_close(server.load(), fd);
+    }
+#endif
+}
+
+static void network_got_ip(const ip_event_got_ip_t *event)
+{
+#if CONFIG_DIGIBRIDGE_TCI_CONTROL
+    network_up.store(true);
+#endif
+    icom_lan_set_network_up(true, ntohl(event->ip_info.ip.addr));
+    ESP_LOGI(TAG, "TCI endpoint ws://" IPSTR ":%u/",
+             IP2STR(&event->ip_info.ip), tci_server_port.load());
+#if CONFIG_DIGIBRIDGE_WEB_UI
+    ESP_LOGI(TAG, "Web UI http://" IPSTR ":%u/ (trusted LAN only)",
+             IP2STR(&event->ip_info.ip), static_cast<unsigned>(CONFIG_DIGIBRIDGE_WEB_PORT));
+#endif
+}
+
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -2858,20 +2924,12 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
             ESP_ERROR_CHECK(esp_wifi_connect());
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        wifi_has_ip.store(false);
-        icom_lan_set_network_up(false, 0);
-#if CONFIG_DIGIBRIDGE_TCI_CONTROL
-        network_up.store(false);
-        generation.fetch_add(1);
-#endif
-        tci_stop_tx();
-        icom_lan_stop_tx();
-#if CONFIG_DIGIBRIDGE_TCI_CONTROL
-        const int fd = client_fd.load();
-        if (fd >= 0) {
-            httpd_sess_trigger_close(server.load(), fd);
+        const auto *event = static_cast<const wifi_event_sta_disconnected_t *>(data);
+        if (event) {
+            ESP_LOGW(TAG, "Wi-Fi disconnected: reason=%u", static_cast<unsigned>(event->reason));
         }
-#endif
+        wifi_has_ip.store(false);
+        network_disconnected();
         if (wifi_auto_reconnect.load()) {
             ESP_LOGW(TAG, "Wi-Fi disconnected; retrying");
             const esp_err_t err = esp_wifi_connect();
@@ -2881,26 +2939,16 @@ static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         wifi_has_ip.store(true);
-#if CONFIG_DIGIBRIDGE_TCI_CONTROL
-        network_up.store(true);
-#endif
         if (wifi_got_ip_sem) {
             xSemaphoreGive(wifi_got_ip_sem);
         }
         const auto *event = static_cast<ip_event_got_ip_t *>(data);
-        icom_lan_set_network_up(true, ntohl(event->ip_info.ip.addr));
-        ESP_LOGI(TAG, "TCI endpoint ws://" IPSTR ":%u/",
-                 IP2STR(&event->ip_info.ip), tci_server_port.load());
-#if CONFIG_DIGIBRIDGE_WEB_UI
-        ESP_LOGI(TAG, "Web UI http://" IPSTR ":%u/ (trusted LAN only)",
-                 IP2STR(&event->ip_info.ip), static_cast<unsigned>(CONFIG_DIGIBRIDGE_WEB_PORT));
-#endif
+        network_got_ip(event);
         int8_t tx_power = 0;
         const esp_err_t power_err = esp_wifi_get_max_tx_power(&tx_power);
         if (power_err == ESP_OK) {
-            ESP_LOGI(TAG, "Wi-Fi TX ceiling: driver=%d.%02d dBm (raw=%d quarter-dBm); PHY=%d dBm",
-                     tx_power / 4, (tx_power % 4) * 25, tx_power,
-                     CONFIG_ESP_PHY_MAX_WIFI_TX_POWER);
+            ESP_LOGI(TAG, "Wi-Fi TX ceiling: driver=%d.%02d dBm (raw=%d quarter-dBm)",
+                     tx_power / 4, (tx_power % 4) * 25, tx_power);
         } else {
             ESP_LOGW(TAG, "Wi-Fi TX ceiling unavailable: %s", esp_err_to_name(power_err));
         }
@@ -2946,6 +2994,59 @@ static bool prompt_wifi_credentials(char *ssid, size_t ssid_size,
     }
 }
 
+static esp_err_t start_network_services()
+{
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+    console_exec_mux = xSemaphoreCreateMutex();
+    console_done_sem = xSemaphoreCreateBinary();
+    if (!console_exec_mux || !console_done_sem) {
+        ESP_LOGE(TAG, "Cannot create console synchronization primitives");
+        return ESP_ERR_NO_MEM;
+    }
+#endif
+    if (digibridge_protocol_mode() != ProtocolMode::Icom) {
+        const esp_err_t err = start_server();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "TCI server startup failed: %s", esp_err_to_name(err));
+            return err;
+        }
+    } else {
+        ESP_LOGI(TAG, "TCI server disabled by saved 'proto icom' setting");
+    }
+#if CONFIG_DIGIBRIDGE_WEB_UI
+    if (start_web_ui() != ESP_OK) {
+        ESP_LOGW(TAG, "Continuing without web UI");
+    }
+#endif
+    return ESP_OK;
+}
+
+#if CONFIG_DIGIBRIDGE_P4_ETHERNET
+static bool ethernet_has_ip = false;
+
+static void ethernet_event(void *, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == ETH_EVENT && id == ETHERNET_EVENT_CONNECTED) {
+        ESP_LOGI(TAG, "Ethernet link up; waiting for DHCP");
+    } else if ((base == ETH_EVENT &&
+                (id == ETHERNET_EVENT_DISCONNECTED || id == ETHERNET_EVENT_STOP)) ||
+               (base == IP_EVENT && id == IP_EVENT_ETH_LOST_IP)) {
+        ESP_LOGW(TAG, "Ethernet link or IP lost; stopping TX");
+        ethernet_has_ip = false;
+        network_disconnected();
+    } else if (base == IP_EVENT && id == IP_EVENT_ETH_GOT_IP) {
+        const auto *event = static_cast<const ip_event_got_ip_t *>(data);
+        if (ethernet_has_ip && event->ip_changed) {
+            ESP_LOGW(TAG, "Ethernet IP changed; stopping TX and closing sessions");
+            network_disconnected();
+        }
+        ethernet_has_ip = true;
+        network_got_ip(event);
+    }
+}
+
+#endif
+
 static void network_task(void *)
 {
     if (!uart_is_driver_installed(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM))) {
@@ -2983,6 +3084,24 @@ static void network_task(void *)
     ESP_LOGI(TAG, "Active protocol: %s; rig profile: %s",
              digibridge_protocol_name(digibridge_protocol_mode()),
              digibridge_rig_name(digibridge_rig_type()));
+
+#if CONFIG_DIGIBRIDGE_P4_ETHERNET
+    uint16_t ethernet_port = kDefaultTciServerPort;
+    if (load_tci_port(ethernet_port)) {
+        tci_server_port.store(ethernet_port);
+        ESP_LOGI(TAG, "Restored TCI port %u from NVS", ethernet_port);
+    }
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    if (start_network_services() == ESP_OK) {
+        start_p4_ethernet(ethernet_event);
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+        audio_console();
+#endif
+    }
+    vTaskDelete(nullptr);
+    return;
+#endif
 
     wifi_got_ip_sem = xSemaphoreCreateBinary();
     if (!wifi_got_ip_sem) {
@@ -3046,25 +3165,10 @@ static void network_task(void *)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     std::memset(&config, 0, sizeof(config));
-#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
-    console_exec_mux = xSemaphoreCreateMutex();
-    console_done_sem = xSemaphoreCreateBinary();
-#endif
-    if (digibridge_protocol_mode() != ProtocolMode::Icom) {
-        const esp_err_t server_err = start_server();
-        if (server_err != ESP_OK) {
-            ESP_LOGE(TAG, "TCI server startup failed: %s", esp_err_to_name(server_err));
-            vTaskDelete(nullptr);
-            return;
-        }
-    } else {
-        ESP_LOGI(TAG, "TCI server disabled by saved 'proto icom' setting");
+    if (start_network_services() != ESP_OK) {
+        vTaskDelete(nullptr);
+        return;
     }
-#if CONFIG_DIGIBRIDGE_WEB_UI
-    if (start_web_ui() != ESP_OK) {
-        ESP_LOGW(TAG, "Continuing without web UI");
-    }
-#endif
     wifi_auto_reconnect.store(true);
     ESP_ERROR_CHECK(esp_wifi_start());
     int8_t saved_qdbm = 0;

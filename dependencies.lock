@@ -1,4 +1,18 @@
 dependencies:
+  espressif/asio:
+    component_hash: 3cf486ada17eca189ad68be1e8c5dfe757df5baa6dfd42c97872f950d559ae74
+    dependencies:
+    - name: espressif/sock_utils
+      registry_url: https://components.espressif.com
+      require: private
+      version: ^0.1
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.32.0~2
   espressif/cmake_utilities:
     component_hash: 351350613ceafba240b761b4ea991e0f231ac7a9f59a9ee901f751bddc0bb18f
     dependencies:
@@ -9,6 +23,70 @@ dependencies:
       registry_url: https://components.espressif.com
       type: service
     version: 0.5.3
+  espressif/eppp_link:
+    component_hash: c1369b37f2b0b427b198ae14e07e7547d3da92b95fe4dc7f949e5de560b35f21
+    dependencies:
+    - name: espressif/esp_serial_slave_link
+      registry_url: https://components.espressif.com
+      require: private
+      version: ^1.1.0
+    - name: idf
+      require: private
+      version: '>=5.2'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.1.6
+  espressif/esp_hosted:
+    component_hash: 0dbfbec0c1cbb1bb854b16aa66457bb6b70debf677903134c769ef5874669803
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.3'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 2.13.1
+  espressif/esp_serial_slave_link:
+    component_hash: ac1776806de0a6e371c84e87898bb983e19ce62aa7f1e2e5c4a3b0234a575d2c
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.1.2
+  espressif/esp_wifi_remote:
+    component_hash: 50d3beaf95c0bc47d0fcf56752beaf3cbaae981fd8c3b74d6890b45d8be689fe
+    dependencies:
+    - name: espressif/esp_hosted
+      registry_url: https://components.espressif.com
+      require: private
+      rules:
+      - if: target in [esp32h2, esp32p4]
+      version: '>=2.11'
+    - name: espressif/wifi_remote_over_eppp
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=0.1'
+    - name: idf
+      require: private
+      version: '>=5.3'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.6.4
+  espressif/sock_utils:
+    component_hash: 8188e758451f5cdf2b8d11205237986dd85760662f325132d1cd173fc081c988
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 0.1.0
   espressif/usb:
     component_hash: 5bcbf1bde509faef0750bbae5595b38e91cbbbd9aa0e3d308be64f9279b78aa0
     dependencies:
@@ -16,7 +94,7 @@ dependencies:
       require: private
       version: '>=5.5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
@@ -93,26 +171,68 @@ dependencies:
     - linux
     version: 1.5.1
   espressif/usb_host_vcp:
-    component_hash: af3484b5424231ff3102e149ea6f1146e97faa9fbbe0af3684d234f10d1a919e
+    component_hash: 99b3ad314fa966cb32970e468625672994e259c69c7c668d9c0a13d65993a0e7
     dependencies:
     - name: espressif/usb_host_cdc_acm
       registry_url: https://components.espressif.com
       require: public
       version: '>=1.0.4,<3.0.0'
+    - name: idf
+      require: private
+      version: '>=4.4'
     source:
       registry_url: https://components.espressif.com/
       type: service
-    version: 1.0.0~6
+    version: 1.0.0~5
+  espressif/wifi_remote_over_eppp:
+    component_hash: 1fd6968af20f0b19e421f6b519b0a8caf81d689afc3783b564c28559e45f66ef
+    dependencies:
+    - name: espressif/eppp_link
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=0.1'
+    - name: idf
+      require: private
+      version: '>=5.3'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 0.3.3
   idf:
     source:
       type: idf
-    version: 6.1.0
+    version: 6.1.1
+  javivilarroig/spdlog:
+    component_hash: 3f772859b2af0444ae7d00e838b3ed455eb890dfdb6457765cbd0b8ab4a8a1ff
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.14.1
+  usbipdcpp:
+    component_hash: c714cd9a4508355966a09d9fd5d4a886114267a3e2a7324b172823a2b8f3c9f9
+    dependencies:
+    - name: idf
+      version: '>=4.1.0'
+    - name: javivilarroig/spdlog
+      version: ^1.14.1
+    - name: espressif/asio
+      version: ^1.32.0
+    source:
+      git: https://github.com/yunsmall/usbipdcpp_esp32.git
+      path: components/usbipdcpp
+      type: git
+    version: b63f1a1c4e881590fd2985d26ee3fdcd678e938d
 direct_dependencies:
+- espressif/esp_hosted
+- espressif/esp_wifi_remote
+- espressif/usb
 - espressif/usb_host_cdc_acm
 - espressif/usb_host_cp210x_vcp
 - espressif/usb_host_uac
 - espressif/usb_host_vcp
 - idf
-manifest_hash: f8f9b8fefd7379f9dcbe8b348367adbee2cc9c302b53d71362d9ed3db1fb7eca
-target: esp32s3
+- usbipdcpp
+manifest_hash: 9d644d8d582c790934cccf36584549062b676e0701a39d3377c9bdbe75f19964
+target: esp32p4
 version: 3.0.0

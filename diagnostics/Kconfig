@@ -14,6 +14,7 @@ config DIGIBRIDGE_CAT_ISOLATION_TEST
 
 config DIGIBRIDGE_K3_CAT_TEST
     bool "Send one Elecraft K3 VFO A read query on connection"
+    depends on !DIGIBRIDGE_USBIP
     default n
     help
         Configure the CP210x for 38400 8N1 and send FA; after each
@@ -21,6 +22,7 @@ config DIGIBRIDGE_K3_CAT_TEST
 
 config DIGIBRIDGE_AUDIO_RX_TEST
     bool "Capture ten seconds of 48 kHz USB audio input"
+    depends on !DIGIBRIDGE_USBIP
     default n
     help
         Capture and summarize the DigiRig's mono 16-bit input. No audio

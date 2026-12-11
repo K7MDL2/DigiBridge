@@ -6,6 +6,122 @@ current overview. Build commands below are run from the repository root;
 profiles under `diagnostics/config` are diagnostics and experiments, not
 production defaults.
 
+## Experimental P4 USB/IP profile
+
+Select **DigiBridge -> USB/IP physical device forwarding** with the P4 board
+and Ethernet enabled. `config/sdkconfig.p4-usbip` supplies the USB/IP-specific
+settings on top of `config/sdkconfig.p4-wifi6-poe-eth`; it enables C++ RTTI and
+disables ESP-Hosted and Wi-Fi Remote. The profile builds with the separate
+ESP-IDF `release/v6.1` checkout described below. The profile was flashed to the
+P4 on COM57 and obtained `192.168.2.54` by DHCP. A USB/IP device-list request
+returned the DigiRig audio device (`0d8c:013c`, bus ID `1-1`) and CP210x
+serial device (`10c4:ea60`, bus ID `1-2`). The boot log also reported a USB
+EP0 STALL and socket-buffer option warnings. On Linux Mint, attaching the
+CP210x with `sudo usbip attach` created `/dev/ttyUSB0`. The operator confirmed
+SDRoxide tunes the K3 after correcting CAT baud from 19200 to 38400.
+Initial audio attachment reached enumeration but the session ended with
+`Unknown transfer type for endpoint 82: 9`. After manually flashing the
+endpoint-type fix below, the operator reported CAT and audio working in
+SDRoxide on Windows with usbip-win2 (CAT on COM2, 38400 baud).
+The supplied log still shows repeated `tweak_clear_halt_cmd` failures:
+`usb_host_endpoint_clear` returns `ESP_ERR_INVALID_STATE`, and the adapter
+reports the special control request as failed. Pending-read cancellations
+on endpoint 130 (`0x82`) also appear. Their trigger and operational impact
+are not yet established; this is not an error-free or endurance-qualified
+result. The operator subsequently confirmed CAT PTT works, but has not yet
+verified TX audio at the radio. Audio quality, sustained operation, and
+disconnect recovery need separate validation.
+
+In the subsequent Windows TX disconnect test, the operator reported SDRoxide
+hung and the K3 stayed in TX. The firmware logged Ethernet loss and returned
+both audio and CAT devices to the available pool as their session threads
+exited. DHCP and later imports of both devices succeeded after reconnection,
+but that does not establish application recovery or PTT release. This is a
+confirmed disconnect-safety failure: USB/IP session cleanup does not unkey
+the radio. Stop TX disconnect tests, keep RF physically inhibited, and do not
+use this mode for unattended or on-air TX. The operator confirmed CAT is the
+PTT method and RTS/DTR PTT does not work with this setup. A local release
+path would therefore need CAT access rather than merely clearing modem lines.
+Repeated endpoint clear-halt errors also remain unresolved; the log does not
+establish that they caused either the application hang or retained TX.
+
+USB/IP is exclusive of TCI, Icom LAN, and local CAT/audio host drivers.
+The server listens on TCP 3240 without authentication. Use only a trusted LAN,
+and keep RF physically inhibited: PC control bypasses the DigiBridge PTT
+watchdog, and network loss does not guarantee that the radio unkeys. The
+DigiRig hub requires full/low-speed host mode, excluding high-speed USB.
+The operator's Windows USB/IP client is
+[vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2); initial CAT/audio
+operation is operator-confirmed, with the limitations above.
+
+USB/IP diagnostics are translated to English by
+`cmake/usbip_english_logs.cmake` when USB/IP mode is enabled. It builds translated
+copies of the pinned component sources and headers inside the build directory,
+without modifying the managed dependency, its comments, or license notices.
+Only string literals change; log levels, format arguments, and protocol handling
+are preserved. Rebuild and flash to use the English messages. The earlier Linux
+sysfs attach error was resolved by running the attach command with `sudo`.
+
+`cmake/usbip_endpoint_type.cmake` fixes the pinned adapter's endpoint cache:
+`UsbEndpoint.attributes` must contain only the low two transfer-type bits of
+`bmAttributes`, matching the core's libusb backend. Otherwise adaptive ISO
+audio (`0x09`) is misclassified as an unknown type instead of isochronous
+(`0x01`), disconnecting the session. The original descriptors are unchanged,
+so ESP-IDF retains the synchronization/usage bits for hardware configuration.
+The host regression test exercises the actual generated endpoint constructor
+with asynchronous/adaptive/synchronous ISO, implicit-feedback, and ordinary
+control/bulk/interrupt descriptors. The subsequent Windows CAT/audio result
+is recorded above; Linux audio has not been operator-confirmed.
+
+The component manager fetches the pinned
+[usbipdcpp_esp32 adapter](https://github.com/yunsmall/usbipdcpp_esp32)
+(Apache-2.0) and its pinned
+[usbipdcpp core](https://github.com/yunsmall/usbipdcpp) (LGPL-3.0).
+Distributions must retain applicable upstream license notices and source.
+
+## ESP32-P4 Wi-Fi migration (in progress)
+
+The Waveshare ESP32-P4-WIFI6-POE-ETH profile uses the onboard ESP32-C6 over
+SDIO for Wi-Fi. Its USB-A host is forced to full/low speed for the DigiRig:
+the host stack cannot use a high-speed hub's transaction translator for the
+DigiRig's full-speed devices. This disables high-speed USB operation in this
+profile. The workaround requires `espressif/usb` 1.6.1 or later and an ESP-IDF
+USB DWC HAL that provides `usb_dwc_hal_init_with_config`; ESP-IDF v6.1.0 does
+not provide it. A separate `release/v6.1` checkout at commit `f055aa28` and
+ESP-Hosted 2.13.1 built successfully.
+
+On the P4, the user confirmed SDRoxide Icom LAN CAT, receive audio, and PTT
+with the radio in test mode and RF inhibited. The log shows DigiRig audio
+capture without timeouts, CAT tuning, and USB TX audio transfers. Two PTT
+attempts without TX audio were stopped by the 1.5-second audio watchdog; a
+later TX session reported seven end-of-stream underruns and another reported
+none. The ESP-Hosted co-processor version warning remains unresolved. The web
+server responded with its authentication-setup lock. This short test does not
+establish sustained operation, on-air TX audio quality, or Ethernet. Keep
+transmission physically inhibited until coordinated testing; on startup the K3
+briefly reported TX/pseudo-TX before reporting RX. An Ethernet DHCP path has
+been added. On the first Ethernet boot, the link came up, DHCP assigned an
+address, the Icom LAN server started, DigiRig USB audio and CAT enumerated,
+and the locked web UI returned HTTP 403. During RF-inhibited tests, receive
+audio resumed after cable reconnection; on a cable pull during PTT the logs
+showed an RX command and the operator reported the K3 stopped transmitting.
+SDRoxide did not immediately detect the loss and cancelled the FT8 QSO.
+The K3 subsequently reported a brief TX/pseudo-TX state before RX; disconnect
+safety remains unresolved. After a later TX attempt, USB errors preceded an
+interrupt watchdog reset; its cause is not yet established. ESP-Hosted also
+starts automatically in Ethernet mode despite Wi-Fi not being connected, so
+the coprocessor is not yet fully disabled. Keep RF inhibited and automatic TX
+off while investigating. The experimental USB/IP profile is separate from
+this legacy Ethernet firmware and does not resolve its watchdog issue.
+
+In one repeated cable-pull test the operator reported recovery without another
+reboot. After audio stopped, link loss was logged about 1.2 seconds later and
+the K3 was requested to return to RX; the link and DHCP subsequently
+recovered. Another brief `TQ1` followed the second RX command, then `TQ0`;
+previous tests showed `TQ1` alone does not establish physical transmission.
+This repeat does not resolve the earlier watchdog or establish a worst-case
+disconnect response time.
+
 ## 2026-12-07: PSRAM audio rings, Core 1 UAC 10 ms URBs, Icom LAN (RS-BA1), and `proto`/`rig` controls
 
 * **PSRAM SPSC RX ring & Core 1 UAC 10 ms URBs**: Enabled 8 MB Octal PSRAM on

@@ -254,7 +254,7 @@ button.warn{background:#fff0f0;border-color:#c66;color:#900}
 </head>
 <body>
 <h1>DigiBridge</h1>
-<p class="note">ESP32-S3 TCI &amp; Icom LAN Bridge — HTTP Basic login enabled (set/reset password via USB serial console only).</p>
+<p class="note">DigiBridge TCI &amp; Icom LAN Bridge — HTTP Basic login enabled (set/reset password via USB serial console only).</p>
 
 <h2>Status <button type="button" onclick="refreshStatus()">Refresh</button></h2>
 <pre id="status">Loading...</pre>

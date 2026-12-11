@@ -20,7 +20,20 @@ After letting the above experience soak in, I think I have a better path in mind
 
 Current status
 
-The released DigiBridge is an ESP32-S3 TCI and Icom LAN bridge, primarily for a K3 and DigiRig. USB/IP and ESP32-P4 support are not implemented yet.
+The released DigiBridge is an ESP32-S3 TCI and Icom LAN bridge, primarily for a K3 and DigiRig. ESP32-P4 Ethernet and exclusive USB/IP support are experimental; Linux Mint USB/IP CAT tuning works at 38400 baud, and the operator reports CAT and audio working in SDRoxide on Windows using usbip-win2.
+
+The P4 USB/IP profile uses wired Ethernet and listens on TCP port `3240`.
+It does not run the TCI/Icom LAN services or local CAT/audio drivers. USB/IP
+has no authentication and bypasses the CAT/PTT watchdog: use a trusted LAN
+and keep RF physically inhibited. The DigiRig hub requires full/low-speed
+USB host mode. A compatible USB/IP client is required. Initial Windows testing
+uses [usbip-win2](https://github.com/vadimgrn/usbip-win2); repeated endpoint
+clear-halt errors remain unresolved. The operator also confirmed CAT PTT operation
+(RTS/DTR PTT does not work with this setup);
+TX audio at the radio is not yet verified. **A disconnect during TX left the
+K3 transmitting and hung SDRoxide.** USB/IP session cleanup did not unkey the
+radio. Do not use this experimental mode for unattended or on-air TX.
+Sustained audio and safe disconnect recovery are not qualified.
 
 Proposed next version
 
@@ -28,7 +41,7 @@ A Waveshare ESP32-P4-WIFI6-POE-ETH module sits near the radio connected to a Dig
 ````
 PC applications ↔ USB/IP client ↔ Ethernet ↔ DigiBridge ↔ USB ↔ DigiRig ↔ Radio
 ````
-The goal is for Windows or Linux applications to use the DigiRig’s serial and audio interfaces as if they were connected locally. USB/IP would be user-selected and exclusive of the existing TCI/Icom LAN server modes. Retaining those servers is no longer a priority.  USB/IP should be native to most versions of Windows and Linux.
+The goal is for Windows or Linux applications to use the DigiRig’s serial and audio interfaces as if they were connected locally. USB/IP is user-selected and exclusive of the existing TCI/Icom LAN server modes. Retaining those servers is no longer a priority. Linux has USB/IP client support; a suitable Windows client must be separately verified.
 
 Rig-local features
 - Band decoder: configurable per-band outputs for amplifiers, transverters, antenna switches and other equipment.
@@ -348,7 +361,7 @@ On boards sharing a single USB 5 V rail between the ESP32-S3 and DigiRig Mobile 
 
 ### Brief `K3 reported TX/pseudo-TX ON (TQ)` on client disconnect
 
-When a TCI client disconnects or resets (`errno=104`), DigiBridge unconditionally sends a safety `RX;` CAT command. On an Elecraft K3 that is already idle in RX, the radio can briefly reply `TQ1;` (its "pseudo-TX" state) for ~600–700 ms before returning to `TQ0;` (`TX/pseudo-TX OFF`) without actually keying or transmitting. This is normal K3 behavior and harmless.
+When a client disconnects, DigiBridge requests `RX;` for safety. A K3 may briefly reply `TQ1;` before returning to `TQ0;`, including when the dedicated TX indicator was previously observed to remain off. `TQ1` alone does not establish whether the radio keyed; verify the radio's TX indicator with RF inhibited.
 
 ---
 

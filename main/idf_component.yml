@@ -4,3 +4,21 @@ dependencies:
   espressif/usb_host_cp210x_vcp: "^2"
   espressif/usb_host_vcp: "^1"
   espressif/usb_host_uac: "1.5.1"
+  espressif/usb:
+    version: ">=1.6.1,<2.0"
+    rules:
+      - if: "target == esp32p4"
+  espressif/esp_wifi_remote:
+    version: ">=1.6,<2.0"
+    rules:
+      - if: "target == esp32p4"
+  espressif/esp_hosted:
+    version: ">=2.12.11,<3.0"
+    rules:
+      - if: "target == esp32p4"
+  usbipdcpp:
+    git: https://github.com/yunsmall/usbipdcpp_esp32.git
+    path: components/usbipdcpp
+    version: b63f1a1c4e881590fd2985d26ee3fdcd678e938d
+    rules:
+      - if: 'target == esp32p4 && $CONFIG{DIGIBRIDGE_USBIP} == True'
