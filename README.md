@@ -28,7 +28,9 @@ A Waveshare ESP32-P4-WIFI6-POE-ETH module sits near the radio connected to a Dig
 ````
 PC applications ↔ USB/IP client ↔ Ethernet ↔ DigiBridge ↔ USB ↔ DigiRig ↔ Radio
 ````
-The goal is for Windows or Linux applications to use the DigiRig’s serial and audio interfaces as if they were connected locally. USB/IP would be user-selected and exclusive of the existing TCI/Icom LAN server modes. Retaining those servers is no longer a priority.  USB/IP should be native to most versions of Windows and Linux.
+The goal is for Windows or Linux applications to use the DigiRig’s serial and audio interfaces as if they were connected locally. USB/IP would be user-selected and exclusive of the existing TCI/Icom LAN server modes. Retaining those servers is no longer a priority.  USB/IP should be native to most versions of Windows and Linux.  I got USBIP working well but has a difficult issue - how to stop a transmitter in TX mode during a loss of network connection, there is nothing on the radio side that is watching and knows how to talk to each specific radio model connected.
+
+--> What I have now that will likely be the final answer is hamlib's new NET interface that carries CAT over a network connection as before, but now also carries audio.  It is in development still but I have it working well so far with WSJT-X built from source with some local fixes.  I wil lbe monitoring hamlib's NET progress and maybe help along the way if I can.  In the meantime the IcomNet config is pretty good, you have to do a mapping between the Icom commands and your rigs equivalent, not that hard.
 
 Rig-local features
 - Band decoder: configurable per-band outputs for amplifiers, transverters, antenna switches and other equipment.
