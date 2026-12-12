@@ -2,6 +2,10 @@ build/
 build-p4/
 build-p4-release/
 build-p4-usbip/
+build-p4-hamlib/
+build-hamlib-stream-client/
+sdkconfig.p4-hamlib.generated
+sdkconfig.p4-hamlib.generated.old
 sdkconfig.p4.generated
 sdkconfig.p4.generated.old
 sdkconfig.p4-usbip.generated

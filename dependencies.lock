@@ -1,18 +1,4 @@
 dependencies:
-  espressif/asio:
-    component_hash: 3cf486ada17eca189ad68be1e8c5dfe757df5baa6dfd42c97872f950d559ae74
-    dependencies:
-    - name: espressif/sock_utils
-      registry_url: https://components.espressif.com
-      require: private
-      version: ^0.1
-    - name: idf
-      require: private
-      version: '>=5.0'
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 1.32.0~2
   espressif/cmake_utilities:
     component_hash: 351350613ceafba240b761b4ea991e0f231ac7a9f59a9ee901f751bddc0bb18f
     dependencies:
@@ -77,16 +63,6 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.6.4
-  espressif/sock_utils:
-    component_hash: 8188e758451f5cdf2b8d11205237986dd85760662f325132d1cd173fc081c988
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=5.0'
-    source:
-      registry_url: https://components.espressif.com
-      type: service
-    version: 0.1.0
   espressif/usb:
     component_hash: 5bcbf1bde509faef0750bbae5595b38e91cbbbd9aa0e3d308be64f9279b78aa0
     dependencies:
@@ -202,27 +178,6 @@ dependencies:
     source:
       type: idf
     version: 6.1.1
-  javivilarroig/spdlog:
-    component_hash: 3f772859b2af0444ae7d00e838b3ed455eb890dfdb6457765cbd0b8ab4a8a1ff
-    dependencies: []
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 1.14.1
-  usbipdcpp:
-    component_hash: c714cd9a4508355966a09d9fd5d4a886114267a3e2a7324b172823a2b8f3c9f9
-    dependencies:
-    - name: idf
-      version: '>=4.1.0'
-    - name: javivilarroig/spdlog
-      version: ^1.14.1
-    - name: espressif/asio
-      version: ^1.32.0
-    source:
-      git: https://github.com/yunsmall/usbipdcpp_esp32.git
-      path: components/usbipdcpp
-      type: git
-    version: b63f1a1c4e881590fd2985d26ee3fdcd678e938d
 direct_dependencies:
 - espressif/esp_hosted
 - espressif/esp_wifi_remote
@@ -232,7 +187,6 @@ direct_dependencies:
 - espressif/usb_host_uac
 - espressif/usb_host_vcp
 - idf
-- usbipdcpp
 manifest_hash: 9d644d8d582c790934cccf36584549062b676e0701a39d3377c9bdbe75f19964
 target: esp32p4
 version: 3.0.0

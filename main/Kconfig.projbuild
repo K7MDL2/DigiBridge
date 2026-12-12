@@ -50,9 +50,57 @@ config DIGIBRIDGE_USBIP
         or local USB class drivers. USB/IP does not provide authentication
         or the local CAT/PTT watchdog. Use a trusted network and inhibit RF.
 
+config DIGIBRIDGE_HAMLIB_SPIKE
+    bool "Hamlib K3 Ethernet CAT diagnostic (experimental)"
+    depends on DIGIBRIDGE_P4_ETHERNET && !DIGIBRIDGE_USBIP
+    default n
+    help
+        Build the pinned Hamlib core and Elecraft K3 backend with a local
+        CP210x transport at 38400 baud and an Ethernet rigctld-compatible
+        CAT server on TCP 4532. One client, trusted LAN only. Receive/unkey
+        and split/VFO-B frequency/mode control are allowed. Transmit-on needs
+        the separate bench PTT option. Raw commands are disabled.
+        Receive and transmit streaming need their separate options.
+        Keep RF inhibited during testing.
+
+config DIGIBRIDGE_HAMLIB_CAT_PTT
+    bool "Enable RF-inhibited Hamlib CAT PTT bench test"
+    depends on DIGIBRIDGE_HAMLIB_SPIKE
+    default n
+    help
+        Allow CAT keying with a fixed 180-second deadline and receive readback.
+        Client/network loss, timeout, or PTT errors lock TX until reboot.
+        This software guard cannot unkey through a disconnected USB/CAT cable
+        or guarantee a hard deadline during blocked CAT I/O. Inhibit RF.
+        This option does not enable transmit audio.
+
+config DIGIBRIDGE_HAMLIB_AUDIO_RX
+    bool "Enable native Hamlib receive audio (experimental)"
+    depends on DIGIBRIDGE_HAMLIB_SPIKE
+    select DIGIBRIDGE_AUDIO_RX_TEST
+    default n
+    help
+        Offer one 48 kHz mono PCM16 receive stream through native Hamlib
+        streaming control and token-bound UDP. Requires a streaming-capable
+        Hamlib client; ordinary WSJT-X NET rigctl does not supply audio.
+        This option alone does not enable USB output, automatic PTT, or TX audio.
+
+config DIGIBRIDGE_HAMLIB_AUDIO_TX
+    bool "Enable RF-inhibited native Hamlib transmit audio (experimental)"
+    depends on DIGIBRIDGE_HAMLIB_AUDIO_RX && DIGIBRIDGE_HAMLIB_CAT_PTT
+    default n
+    help
+        Offer one 48 kHz PCM16 TX stream alongside RX. Mono is duplicated
+        into both DigiRig USB output channels; stereo is passed through.
+        Audio never keys PTT. USB/output failures or missing audio during
+        bridge-owned TX force RX and lock TX until reboot. Startup grace is
+        1 second; subsequent audio gaps are limited to 500 ms. A normal
+        explicit stream close requests RX without a lockout.
+        The 180-second PTT limit still applies. Keep RF inhibited for tests.
+
 config DIGIBRIDGE_TCI_RX
     bool "Enable TCI server and receive audio"
-    depends on !DIGIBRIDGE_USBIP
+    depends on !DIGIBRIDGE_USBIP && !DIGIBRIDGE_HAMLIB_SPIKE
     default n
     select DIGIBRIDGE_AUDIO_RX_TEST
     help

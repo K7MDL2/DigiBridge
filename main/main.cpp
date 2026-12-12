@@ -332,11 +332,16 @@ static void usb_events(void *)
 #if CONFIG_DIGIBRIDGE_USBIP
 void start_usbip_mode();
 #endif
+#if CONFIG_DIGIBRIDGE_HAMLIB_SPIKE
+void start_hamlib_spike();
+#endif
 
 extern "C" void app_main()
 {
 #if CONFIG_DIGIBRIDGE_USBIP
     start_usbip_mode();
+#elif CONFIG_DIGIBRIDGE_HAMLIB_SPIKE
+    start_hamlib_spike();
 #else
 #if CONFIG_DIGIBRIDGE_TCI_RX
 #if CONFIG_DIGIBRIDGE_TCI_CONTROL

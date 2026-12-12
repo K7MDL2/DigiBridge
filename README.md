@@ -14,7 +14,7 @@ I have a related project https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge that is a
 
 This project was born from the desire to use sdroxide or WSJT-X with a pair of Elecraft K3 rigs on more than 1 computer. Since they are non-networked like most radios in existance today, using analog audio and RS232 interfaces, they are tied to a single computer.  I run the same programs on both Windows and Linux computers side-by-side for daily radio operating and for SDR app testing and development.  Hard to do if I have to keep switching radio hardware back and forth all day between multiple computers.  
 
-So I built a TCI interface.  TCI has several controls limitations - it was built for SDRs were most everything is done in the app. IcomNet with mapping to the K3 was a better solution and was quick to add.  But now have to add more rig support and that will be time consuming, and likely result in high support for oddities that will certainly arise.  Look at hamlib history. hamlib is working on network audio transport but it is not available today.
+So I built a TCI interface.  TCI has several controls limitations - it was built for SDRs were most everything is done in the app. IcomNet with mapping to the K3 was a better solution and was quick to add.  But now have to add more rig support and that will be time consuming, and likely result in high support for oddities that will certainly arise.  Look at hamlib history. Hamlib now has an experimental streaming API and rigctld UDP audio protocol in its development sources; DigiBridge does not yet expose that service.
 
 After letting the above experience soak in, I think I have a better path in mind.  
 
@@ -37,6 +37,41 @@ Sustained audio and safe disconnect recovery are not qualified.
 
 Proposed next version
 
+The current investigation is a locally owned Hamlib CAT backend plus a
+rigctld-compatible control/audio service, rather than transparent USB/IP.
+An experimental ESP32-P4 profile builds real pinned Hamlib core/K3 sources
+and controls the DigiRig at 38400 baud. Its single-client Ethernet CAT
+service listens on TCP 4532. The operator confirmed WSJT-X 3.3.0-beta13 CAT
+connection and band changes; logs show PKTUSB and changing frequency.
+Firmware, USB transport, and protocol tests pass, including localhost tests
+with the current D-drive WSJT-X Hamlib client. Receive/unkey (`T 0`) and
+split/VFO-B frequency/mode control are allowed. The operator also confirmed
+Rig split and physical VFO-B changes. The Hamlib overlay now enables an
+**RF-inhibited CAT PTT bench option**: 180-second nonrenewable TX deadline
+(three minutes, allowing WSPR),
+checked unkey, and reboot-only TX lockout after safety trips. It cannot
+release a radio through an unplugged USB/CAT cable or guarantee hard timing
+through blocked CAT I/O. Basic CAT PTT, release at 30 seconds, rejection
+of a subsequent PTT request, re-arming after restart, and immediate RX
+on Ethernet cable removal during PTT are operator-confirmed;
+raw CAT remains disabled. The bench overlay now enables
+native Hamlib receive audio (48 kHz mono PCM16); a five-second real-board
+capture received 240,000 frames. WSJT-X 3.3.0-beta13 includes optional direct
+Hamlib audio, but the original installed Windows build has it compiled out.
+It requires a streaming-enabled WSJT-X build and matching Hamlib, not just
+a DLL replacement. The custom streaming build now has operator-confirmed
+direct RX/FT8 decoding and band/frequency control. Native TX audio is enabled
+for the next RF-inhibited bench test, with startup/starvation/output-fault
+handling and normal-close unkey. Host tests verify exact TX samples and duplex
+RX; physical TX audio and the new three-minute deadline are not yet qualified.
+The isolated native capture client also works. See the
+[build and bench procedure](docs/development.md#hamlibk3-portability-diagnostic).
+First prove one conventional K3/DigiRig combination, then receive streaming
+interoperability, with TX safety separately qualified. Other Hamlib radios are not automatically
+supported by this selected-backend port.
+
+Earlier USB/IP proposal (retained as the rollback experiment):
+
 A Waveshare ESP32-P4-WIFI6-POE-ETH module sits near the radio connected to a DigiRig Mobile as before.  This converts analog and serial for many types of radios. The CPU board has USB OTG 2.0 support with a Type A USB socket and proper current limiting, a USB C programming/debugging connector, Wifi6, BLE 5, and wired ethernet for the most reliable connections with lowest latency.  The WiFi and BLE are offloaded on a ESP32-C6 module.  The P4 is also faster than the S3.  
 ````
 PC applications ↔ USB/IP client ↔ Ethernet ↔ DigiBridge ↔ USB ↔ DigiRig ↔ Radio
@@ -58,7 +93,7 @@ In summary, I see the next release of DigiBridge transitioning to USB/IP and pos
 
 I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mobile are products of [digirig.net](https://digirig.net/).
 
-I am not affiliated with, endorsed by, or sponsored by Icom Incorporated (or Elecraft, Inc.). Icom, IC-705, CI-V, and RS-BA1 are trademarks or registered trademarks of Icom Incorporated; Elecraft and K3 are trademarks of Elecraft, Inc. All product names remain the property of their respective owners. DigiBridge's network and CAT protocol implementations are clean-room implementations following published programming guides and open protocol specifications.
+I am not affiliated with, endorsed by, or sponsored by Icom Incorporated (or Elecraft, Inc.). Icom, IC-705, CI-V, and RS-BA1 are trademarks or registered trademarks of Icom Incorporated; Elecraft and K3 are trademarks of Elecraft, Inc. All product names remain the property of their respective owners. DigiBridge's own network and CAT protocol implementations follow published programming guides and open protocol specifications. The optional Hamlib diagnostic instead compiles upstream Hamlib code with its original license notices.
 
 ---
 

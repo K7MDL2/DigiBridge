@@ -6,6 +6,468 @@ current overview. Build commands below are run from the repository root;
 profiles under `diagnostics/config` are diagnostics and experiments, not
 production defaults.
 
+## Hamlib/K3 portability diagnostic
+
+The USB/IP rollback checkpoint is commit `31a6dc9` on
+`test/p4-usbip-hamlib`. The separate opt-in diagnostic is
+`DIGIBRIDGE_HAMLIB_SPIKE`, under **DigiBridge** in menuconfig. Disable USB/IP
+first to make this option available. It is exclusive of USB/IP, TCI, and
+the local CAT/audio bench modes. Nothing is flashed automatically.
+
+Use the ESP-IDF VS Code extension with the P4 `release/v6.1` environment
+described below. Select these workspace settings, then run **ESP-IDF: Build
+your project**:
+
+```json
+{
+  "idf.buildPath": "build-p4-hamlib",
+  "idf.sdkconfigFilePath": "sdkconfig.p4-hamlib.generated",
+  "idf.sdkconfigDefaults": [
+    "config/sdkconfig.p4-wifi6-poe-eth",
+    "config/sdkconfig.p4-hamlib"
+  ]
+}
+```
+
+The overlay disables USB/IP/ESP-Hosted/Wi-Fi Remote and gives the main
+diagnostic task a 24 KiB stack. Ethernet DHCP is started and a restricted
+rigctld-compatible CAT service listens on TCP 4532 once the K3 opens.
+Reconfiguration may update `dependencies.lock` for the
+selected profile, removing USB/IP-only dependencies in this mode and
+resolving them again when switching back. Restore the USB/IP build directory,
+generated sdkconfig, and overlay names to rebuild that rollback profile.
+
+`components/hamlib/CMakeLists.txt` downloads
+[Hamlib commit 9cab68931351eb619cc0e7d4b3314cad021698cd](https://github.com/Hamlib/Hamlib/tree/9cab68931351eb619cc0e7d4b3314cad021698cd)
+only when enabled, checking archive SHA256
+`926ebf40b5e486683dac4c372a23b694e98e5a11d29aaae1bfbf5a47dc4a3642`.
+It compiles selected core/streaming sources and Kenwood/Elecraft helpers,
+but registers only the real K3 backend. There is no dynamic backend loader,
+all-model registry, netrigctl client, full upstream rigctld application, or
+advertised audio capability. K3 CAT support does not itself supply
+USB/network audio support. The local protocol adapter uses the pinned
+Hamlib runtime state for capability discovery; it is not an ABI-independent
+adapter to arbitrary desktop Hamlib libraries.
+
+Build-local source copies adapt timezone calculation, network discovery,
+numeric DNS errors, the ESP filename macro, and stream capability lists
+(`int32_t` is `long`, not `int`, on this target). Checked patch anchors fail
+configuration if the pinned source no longer matches. The transport replaces
+desktop serial/I/O with synchronous CP210x reads/writes and a 4096-byte receive
+buffer. Overflow invalidates the session; timeouts and unterminated full
+responses fail explicitly. Writes return Hamlib's `RIG_OK` contract.
+Unsupported async/modem-line operations and multicast pipes report failure;
+no unsupported feature is represented as successful. Upstream warnings remain
+visible but nonfatal; local adapter sources retain warnings-as-errors.
+Upstream library sources retain their LGPL-2.1-or-later notices and license
+files in the fetched tree. Distributions must retain applicable notices and
+provide corresponding source and local adaptations under the relevant licenses.
+
+Validation on ESP-IDF 6.1.1 / ESP32-P4: the diagnostic builds and links actual
+`rig_init`, `rig_open`, `rig_get_freq`, `rig_get_mode`, and `elecraft_open`.
+The native-RX Ethernet CAT application binary is 855,040 bytes (`0xd0c00`),
+with 74% of the smallest app partition free. Reported static DIRAM use is
+292,626 bytes; this is not a
+runtime heap/stack measurement or the incremental cost of Hamlib alone.
+The host regression compiles the actual USB adapter with deterministic USB
+and RTOS mocks, checking writes, framing, bounded timeouts, overflow, and
+reconnection. It also compiles upstream `parse_hoststr` against the actual
+pathname initialization extracted from the diagnostic. The USB/IP profile
+also rebuilds with Hamlib disabled and no Hamlib backend in its link map.
+Build and host-test results alone do not establish hardware CAT operation,
+disconnect reliability, streaming interoperability, or TX safety.
+
+The first hardware run found the DigiRig CP210x but failed `rig_open` with
+`-RIG_ENAVAIL` before CAT I/O: upstream classified the bare label `digirig`
+as a network hostname and changed the port type. The diagnostic now uses
+`/dev/digirig`, a logical serial path explicitly excluded by Hamlib's host
+parser. No ESP filesystem device is opened: the local USB adapter still owns
+all I/O. Open errors now distinguish a wrong port type from a missing USB
+device. The parser/transport regression and firmware rebuild pass. After
+manual flashing, the operator confirmed that turning the K3 VFO knob updates
+the frequency in the DigiBridge log. This establishes local Hamlib/K3
+frequency polling, not mode accuracy, control writes, or reconnect endurance.
+The boot log also contains a USB EP0 STALL, but that is not the reason for
+this particular port-type rejection.
+
+Before the Ethernet service was added, WSJT-X 3.3.0-beta13 **Test CAT**
+timed out opening TCP `192.168.2.54:4532` (Windows network error 10060).
+That earlier profile started neither Ethernet nor a rigctld server. The
+secondary `rig_close` invalid-parameter message follows the failed open; the
+TCP connection failure was the relevant blocker.
+
+After manually flashing the Ethernet CAT build, the operator confirmed
+WSJT-X CAT connected and band changes occurred. Logs show frequency changing
+from 10,136,000 to 3,573,000 Hz with PKTUSB/3200 Hz readings. Both RIG and
+Fake It split settings were tried. `S 1 VFOB` (enable split) was rejected
+as intentionally unsupported; `T 0` was also rejected by the first version.
+The operator explicitly did not request PTT: `T 0` means receive/unkey,
+not transmit, and split setup is not a keying request either.
+The corrected version allows `T 0` through the real Hamlib unkey call,
+propagating failure rather than assuming release. Transmit-on values
+remain blocked. At that stage RIG/Fake It split operation was not
+implemented; None was the initial bench setting.
+The operator subsequently reported WSJT-X's "Frequency application could
+not be established" message (2026-12-11T12:33:30.857Z). No matching device
+trace or confirmation of the corrected build/None split setting accompanied
+that report, so its specific cause and frequency-recovery behavior remain
+unresolved. A subsequent latest-build trace confirmed another rejected
+`S 1 VFOB`, and the saved active configuration was later changed to None.
+Initial CAT connection/band changes do not qualify recovery.
+
+The WSJT-X error log also exposed a close-protocol defect: the server closed
+on `q` without acknowledging it, while the NET rigctl client waits for
+`RPRT 0`. Upstream rigctld sends that acknowledgement before closing.
+The dispatcher now does the same; the socket loop sends the queued reply
+before closing. An installed-client regression reproduced
+`netrigctl_close: close error` before this correction and passes afterward,
+including two successive localhost sessions. The earlier VFO response and
+TCP connection timeouts are not explained by this close defect alone.
+During inspection, WSJT-X held an established CAT connection and local K3
+polling continued, but its status indicator was amber. The operator
+subsequently confirmed frequency/band changes work with Split Operation
+None and fail with Rig, consistent with the deliberate split-enable
+rejection. This establishes the no-split band-change bench case, not
+hardware disconnect/reconnect recovery after the close correction.
+
+### Restricted Ethernet CAT service
+
+The service provides `chk_vfo`, `dump_state`, frequency/mode/VFO get/set,
+split enable/disable and TX frequency/mode get/set, PTT read, receive/unkey,
+power-state read,
+mode-lock read, and server information. It supports short and long commands
+and `+` extended responses. Discovery exposes only the implemented subset:
+no TX ranges, optional functions/levels, or audio formats. CAT PTT capability
+is advertised only when the separate bench PTT option is enabled.
+`+\\stream_caps` returns an empty successful capability list unless the
+separate native receive-audio option is enabled. Unsupported
+commands, including raw CAT, return explicit errors. Transmit-on is rejected
+unless the bench PTT option is enabled and its guard has not tripped.
+
+Split support forwards `S/s`, `I/i`, `X/x`, and combined `K/k` to actual
+Hamlib split APIs. It does not simulate success or keep a separate network
+split state. Split frequency/mode operations use `RIG_VFO_TX`, matching
+upstream rigctld; the K3 backend addresses VFO B and verifies split assignment
+through CAT. `None` mode and `-1` passband preserve split mode/width where
+the upstream API supports them. Ordinary receive frequency/mode calls and
+the protocol's existing no-VFO-argument mode remain unchanged. The backend's
+emulated VFO selection supports NET rigctl's assisted split operations.
+The installed client can use ordinary `M` with B selected rather than `X`.
+The pinned K3 ordinary mode setter can synchronize both VFO modes while
+split is active; this port preserves that backend policy. Cross-mode K3
+independence is not established by the mock A/B isolation test.
+Split preparation is separate from keying and introduces no audio.
+
+The operator then exercised several band changes and Rig/Fake It setting
+changes on the split-enabled build. The posted ELF hash prefix `ff71d835b`
+matches the built image. Its trace shows 7.074, 18.100, 24.915, and 3.573 MHz,
+PKTUSB/3200 Hz, and client disconnect/reconnect events, without the previous
+`S 1 VFOB` rejection. This is initial band/settings bench coverage; the
+periodic log reads VFO A only and does not establish physical VFO-B frequency
+or split-state readback. The operator subsequently confirmed Rig split and
+physically observed VFO B changing, completing that initial bench check.
+The WSJT-X syslog still contains a VFO timeout at
+12:54:49 around the firmware rebuild; that entry alone does not establish
+whether it occurred during flashing/startup or normal service.
+
+Only one client is accepted. Network parsing and all radio operations share
+the local CAT owner's main task, so no TCP worker races USB reads or radio
+cleanup. Input lines are bounded to 255 bytes and responses to 8191 bytes;
+partial input/output is handled without blocking the task on a slow client.
+Incomplete lines/stalled output expire after five seconds, idle clients after
+60 seconds unless PTT or a native audio stream is active (its UDP subscribe and
+keepalive deadline is 30 seconds). Ethernet loss/IP changes invalidate the socket session even if
+the link returns quickly; radio loss closes the client before rig cleanup.
+There is no authentication or encryption: use a trusted LAN only.
+
+The default-off `DIGIBRIDGE_HAMLIB_CAT_PTT` option is explicitly enabled by
+`config/sdkconfig.p4-hamlib` for RF-inhibited PTT bench testing. Startup must
+send RX and confirm receive before accepting a client. `T 1/2/3` use actual
+Hamlib CAT keying; `T 0` unkeys. Both directions require fresh PTT readback,
+temporarily disabling and restoring Hamlib's cache timeout (the pinned
+implementation shares that timeout across selections).
+
+The first key request starts a 180-second monotonic deadline; repeated
+commands do not extend it. Successful normal `T 0` permits the next cycle.
+Timeout, owner disconnect/quit, Ethernet loss/IP generation change,
+invalid-byte/oversized/stalled clients, service shutdown, or PTT execution/
+readback errors attempt RX and lock further TX requests until reboot.
+Frequency/mode/VFO/split writes are rejected
+while a bridge-owned TX/unconfirmed release is active. Failed releases
+remain pending and are retried about once a second while the CAT owner can
+run; no new client is served until RX is confirmed. Unkey failure is logged
+explicitly and requires manual intervention, not an assumed safe state.
+The trip latch survives CAT reconnection and radio reopening; only a reboot
+re-arms it. It is not cleared by the application's automatic `T 0`.
+
+The limit was raised from 30 seconds to three minutes at the operator's
+request to accommodate modes such as WSPR. The new limit is host-tested;
+the previous 30-second limit has the hardware observations below.
+
+This is a task-serviced software deadline, not a hard 180-second RF limit:
+in-flight CAT calls, a wedged owner task, failed USB/radio I/O, reset/power
+loss, or a severed CAT cable can delay or prevent unkey. No concurrent
+watchdog task writes into the shared serial stream. An independent radio
+TX timer/hardware interlock is still required for stronger guarantees.
+The optional native TX audio path adds the audio fault handling described below.
+The operator confirmed basic CAT PTT works on the bench build and PTT
+released at 30 seconds. A subsequent `T 3` request returned `RPRT -11`,
+confirming post-timeout TX rejection. After restarting DigiBridge, the
+operator confirmed a short PTT cycle works again. Removing the Ethernet
+cable during PTT returned the radio to RX immediately, as observed by the
+operator; this is not an instrumented latency measurement. The device log
+records Ethernet loss at 76,081 ms and the forcing-RX/TX-lockout action at
+76,093 ms: 12 ms to start handling the loss, not a measured physical unkey
+time. The client disconnected, and the listener and client connection
+returned after Ethernet was restored. CAT-client-only
+disconnect unkey and failed-CAT handling remain unqualified on hardware.
+
+Protocol regressions use the actual pinned headers and production dispatcher
+with mock radio operations. The D-drive client
+`D:\WSJT\wsjtx\bin\rigctl-wsjtx.exe` reports Hamlib 4.7.3~rc,
+2026-12-08, SHA `9fd07b45f`, 64-bit, matching the operator's screenshot.
+It successfully performs discovery, frequency/mode/VFO reads, frequency/mode
+changes, split enable/disable, split frequency/mode writes and readback,
+combined split updates, band changes, and checked PTT on/off against a localhost
+test endpoint. Distinct mock A/B state checks that split updates leave RX
+frequency/mode and selected VFO intact. This is not K3 hardware validation:
+these tests do not replace the operator's physical split/VFO-B checks.
+This caught the required two-line `get_lock_mode` response used during mode
+changes. Verbose client diagnostics are checked for close errors even when
+the client process exits successfully. These are host protocol tests, not
+real TCP/lwIP fault/endurance or real-radio unkey verification. Additional
+deterministic tests compile the production socket loop with OS/clock and
+radio mocks to exercise deadline and teardown unkey paths.
+
+### Native Hamlib receive streaming
+
+The default-off `DIGIBRIDGE_HAMLIB_AUDIO_RX` option is enabled in the active
+Hamlib bench overlay. It reuses the DigiRig UAC capture path for
+48 kHz mono PCM16 input. RX alone never opens USB output or keys PTT. USB
+capture publishes to a bounded 32-packet queue; the CAT owner services
+nonblocking UDP without adding another radio writer. Long CAT calls can
+still delay this task-serviced stream and cause explicitly counted overruns.
+
+The control service offers one `AUDIO_RX` / `PCM_S16` / 48000 Hz / mono
+stream through `stream_caps`, `stream_open`, `stream_status`, and
+`stream_close`. Unsupported formats/rates, IQ streams, TX without its separate
+option, and unsupported
+options fail explicitly; there is no server-side conversion or resampling.
+Headers and capability lines use the pinned upstream serializers. UDP
+requires the opened stream ID and fresh random token, the CAT owner's IPv4
+address, and a SUBSCRIBE handshake. The first valid UDP port is pinned until
+close; valid pings receive PONG. Subscribe/keepalive expiry is 30 seconds.
+CAT teardown/network invalidation closes the UDP stream and discards queued
+samples. Missing PCM for one second or a source disconnect/epoch change
+stops samples and sends upstream ERROR frames to the subscriber.
+
+The original installed D-drive Hamlib 4.7.3~rc DLL has no `rig_stream_*`
+exports, and that WSJT-X executable contains the unavailable streaming stub.
+WSJT-X 3.3.0-beta13 source does include direct Hamlib audio, enabled with
+`WSJT_HAMLIB_STREAMING=ON` and compatible streaming Hamlib headers/library.
+Replacing the original DLL alone cannot enable the compiled-out feature.
+An ordinary NET rigctl connection without that audio integration does not
+deliver streaming audio into WSJT-X. An isolated 64-bit MinGW
+build in `diagnostics/hamlib-stream-client` compiles the pinned upstream
+core/NET backend, the upstream `rigstreamtest`, and a receive-only
+`hamlib-rx` WAV capture tool. It does not replace any installed DLL.
+Physical probing/CI-V framing are explicitly unavailable in this NET-only
+build. A checked build-local NET parser adjustment skips the legitimate
+`stream_caps:` ERP echo instead of warning that the echo lacks `type=`.
+Upstream sources and license notices are retained; this is a diagnostic
+subset build, not a general Hamlib installation.
+
+After the operator flashed the RX build, a real-board native API capture
+from `192.168.2.54:4532` succeeded: exactly 240,000 frames / 5 seconds,
+48 kHz mono PCM16, 480,044 WAV bytes. Sample peak was 15,063 and RMS
+3,248.23, establishing nonzero audio; the client reported no stream loss.
+After a subsequent operator flash, another five-second native API capture
+succeeded with the corrected desktop client and no capability-parser warning.
+A subsequent 65-second receive-only capture produced exactly 3,120,000
+native frames (6,240,044 WAV bytes), with nonzero PCM and no reported stream
+loss. This also exercised reception beyond the 60-second TCP idle threshold.
+The rebuilt firmware ELF SHA256 starts `64636e552749`; the installed image
+was operator-flashed, not written by the assistant.
+The operator confirmed proper-sounding audio, then direct FT8 reception and
+decoding in the custom streaming-enabled WSJT-X build, including working band
+and frequency changes. Extended endurance and audio-specific reconnect
+behavior remain unqualified. Existing CAT/PTT host regressions still pass.
+
+Native host tests exercise the production stream/dispatcher against loopback
+UDP and a mock radio/source: unsupported shapes, token/port binding,
+SUBSCRIBE/ACK, close, exact source/subscribe deadlines, and source epoch
+invalidation. The real pinned upstream NET client receives a native stream,
+and two successive native API WAV captures verify exact frame counts,
+amplitude, frequency, close/reconnect, and source-error propagation. No host
+test keys a physical radio. Build/run commands are in
+[the diagnostic instructions](../diagnostics/README.md#native-hamlib-rx-client).
+
+RX UDP servicing runs in the application-lifetime `hamlib_rx` task, independently
+of the CAT/radio owner and USB capture. It polls every 10 ms with priority 5 and
+a 4096-byte stack; creation failure is explicitly reported before CAT startup.
+The existing stream mutex protects polling, PCM ingestion, and CAT-controlled
+attach/open/close. No radio APIs run in this worker, and the queue, native PCM
+shape, TX guards, and sole radio-writer ownership are unchanged.
+
+This separates a demonstrated transport coupling: blocking K3 calls previously
+delayed RX UDP pumping on the CAT owner. A targeted WSJT-X log showed input
+timing rejection after Tune release (-260.447 ms), followed by detector
+quarantine until the next 15-second period. That timing protection is retained.
+A failing-before/passing-after CAT-owner regression verifies removal of the
+owner's RX pump. The independent native fixture delivers at least 30 continuous
+PCM packets without overruns during a 600 ms simulated CAT block; all three
+native RX/TX test groups and CAT/PTT guard tests pass. The active P4 RX/TX
+firmware builds through the ESP-IDF extension. The operator subsequently flashed
+it and confirmed prompt K3 unkey and on-time, stutter-free RX across repeated
+Tune and FT8 cycles, followed by several calls and a few completed QSOs with
+clean TX tone on a monitor receiver. The prior timing quarantine did not
+reproduce in these tests; black-filled waterfall catch-up remains separate
+desktop behavior. Long-idle stability, endurance and hardware fault-path
+qualification remain pending.
+See [the captured timing evidence and retest procedure](../diagnostics/README.md#wsjt-x-beta13-direct-receive-audio).
+Desktop changes and likely upstream destinations are summarized in
+[the WSJT-X/Hamlib change report](wsjtx-upstream-change-report.md).
+
+### Native Hamlib transmit streaming
+
+The default-off `DIGIBRIDGE_HAMLIB_AUDIO_TX` option is enabled in the active
+Hamlib overlay and depends on native RX and bench CAT PTT. One `AUDIO_TX`
+stream can coexist with RX. It accepts 48 kHz PCM16 mono or stereo; mono is
+duplicated bit-for-bit into both DigiRig USB output channels and explicitly
+reported as `CHANNELS` conversion. Native stereo is passed through. There is
+no resampling, automatic keying, or support for timed bursts/IQ/other formats.
+`require_native` requests that prohibit the required conversion are rejected.
+The USB output is prepared suspended; the existing codec gain is retained,
+and unmute is set and verified. Set conservative WSJT-X attenuation before TX.
+
+TX uses a separate UDP socket, fresh token, and distinct stream ID bound to
+the owning CAT IPv4 session. Unlike RX, the upstream NET TX client begins
+with data rather than SUBSCRIBE. The first valid data, PING, or SUBSCRIBE
+pins its UDP source port. Authenticated malformed PCM, sequence/timestamp
+discontinuity, and queue overflow fail the stream instead of concealing loss.
+A 64-packet bounded queue carries at most 640 ms mono or 320 ms stereo.
+The USB playback task pumps TX UDP independently of blocking CAT operations;
+it never calls radio APIs. Playback waits for explicit bridge-owned PTT and
+approximately 40 ms of PCM (a drain can start a shorter final buffer).
+Playback generations invalidate queued/in-flight samples on unkey, fault,
+close, and session replacement; USB suspend flushes accepted queued output.
+
+When a TX stream exists during bridge-owned TX, initial PCM has a one-second
+grace, followed by a 500 ms maximum network-audio gap. USB disconnect/transfer
+or write failures and stream faults stop playback and notify the CAT owner.
+The CAT owner attempts checked RX, tears down the session, and latches TX off
+until reboot. The 180-second nonrenewable PTT deadline remains independent.
+No new radio writer or hard-real-time safety guarantee is introduced.
+
+`stream_drain` returns retryable timeout until queued/in-flight writes and
+their estimated playback duration plus a 20 ms quiet margin have elapsed.
+It does not prove DAC/RF completion. A fixed one-second drain/tail allowance
+lets the client finish and close; repeated drains do not extend it.
+A normal explicit TX stream close requests checked RX without a lockout;
+closing an already faulted stream during TX cannot bypass the safety latch.
+RX close does not stop TX. Unexpected CAT/network loss retains the existing
+unkey/lockout behavior. Standalone CAT Test PTT without a TX audio stream is
+still allowed and uses the three-minute PTT limit, not the audio watchdog.
+
+Host tests cover exact startup/gap/drain deadlines, owner/token/port binding,
+mono duplication/stereo pass-through, prebuffer, explicit PTT, drain/close,
+stale generations, sequence loss, overflow, and USB sink failure. Production
+stream/PTT tests also advance a deterministic clock through a 120-second
+transmission, verifying all 5,760,000 playback frames, keepalives, the drained
+tail, and normal RX release without the former 30-second cutoff. Production
+CAT-owner tests verify audio-fault unkey, playback invalidation, teardown, and
+post-fault TX rejection. A real upstream NET API probe sends exactly 96,000
+mono source frames while receiving RX, and the mock USB sink verifies every
+stereo sample and the final frame count. The same probe passes when linked
+against the exact Hamlib used by the custom WSJT-X build. These tests use no
+physical radio and do not establish analog TX quality or hardware timing.
+
+The operator subsequently heard a clean short WSJT-X Tune tone at reported
+0.1 W. RX waterfall pauses resumed, but a later cycle tripped the combined
+startup/starvation/drain deadline, forced RX, and latched TX off until reboot;
+the operator confirmed physical RX. The triggering guard phase is not known.
+A desktop-only polling correction now permits stream close/drain between
+complete CAT transactions; its offline latency regression and targeted CAT,
+stream-session, and audio-output tests pass. This does not yet establish the
+hardware fault's cause or qualify TX-to-RX continuity, endurance, or fault
+timing. Firmware guards are unchanged; keep automatic TX off.
+
+After reboot, the operator confirmed Test PTT and immediate K3 RX on Tune
+release, but a later cycle returned retryable `stream_drain 6` timeout at
+118.032 s and tripped the audio guard at 119.036 s. The desktop NET helper
+was incorrectly treating the extended reply header as drain success, leaving
+its final status unread. NET close also joined its potentially one-second
+UDP receiver before sending remote close. Both are now corrected in the
+isolated WSJT-X build, with failing-before/passing-after NET loopback tests
+and passing targeted application tests. Firmware limits are unchanged.
+Physical recovery timing remains unqualified; black waterfall bands include
+intentional RX suspension during TX, not solely post-release delay.
+
+After manually flashing, keep RF inhibited and automatic transmission off.
+Confirm `Hamlib TX output ready`, normal RX/FT8, and CAT. In the custom
+WSJT-X build, enable **Transmit through Hamlib network audio** alongside its
+working native RX setting; use mono and initially leave the TX lead at its
+default. Set high attenuation before a short, operator-initiated Tune test.
+Confirm audio at the DigiRig/radio and immediate normal return to RX, then
+repeat a short cycle to verify normal close did not latch TX off. Stop and
+manually unkey on any failure. Do not start automatic RF operation or WSPR
+until TX audio, the extended PTT timer, and fault handling are qualified on
+the bench. CAT cannot release through a disconnected USB/CAT cable.
+
+### Bench procedure
+
+1. Keep RF physically inhibited and automatic transmission disabled. Close
+   PC USB/IP imports. Connect the DigiRig/K3 to the P4 USB-A host and set K3
+   CAT to **38400 baud, 8N1, no flow control**.
+2. Manually flash the **Hamlib** profile and monitor the programming UART.
+   Expect `Waiting for DigiRig CP210x`, a `rig_open` result/timing, then K3
+   frequency, mode, width, and poll timing approximately every two seconds.
+   Log heap delta and stack high-water values as well.
+3. Tune the K3 front panel and change mode; confirm the logged values follow.
+   Capture the first failing command/error if opening or polling fails.
+4. With RF still inhibited, disconnect/reconnect DigiRig USB. Confirm a
+   stopped session and a fresh open, with no stale replies or repeated heap
+   loss. Do not test USB removal while keyed: CAT cannot release through a
+   disconnected cable.
+5. After DHCP, wait for `CAT listening on TCP 4532`. In WSJT-X select
+   **Hamlib NET rigctl**, server `<DigiBridge-IP>:4532`, and
+   **Split Operation: None**. Test CAT and change bands/mode; confirm the
+   radio and log follow. Do not click Test PTT or enable transmission.
+6. With RF inhibited, test Ethernet reconnect and reconnect the application
+   explicitly. Confirm no old socket commands resume after reconnection.
+   Record failures rather than treating a new DHCP address as proof of
+   application recovery.
+7. After the None baseline passes, select **Split Operation: Rig** and keep
+   automatic TX disabled. Test CAT, change bands, and check VFO A/RX frequency
+   against the requested dial frequency and VFO B against the application's
+   split frequency. Confirm the radio's split indication/readback and that
+   it remains in receive. Do not click Test PTT or enable transmission.
+   Record the exact command/error and physical A/B readings on failure.
+   Revert to None and confirm ordinary band changes still work. Fake It
+   behavior is not qualified by this Rig-split test.
+8. For PTT testing, physically inhibit RF before flashing and leave
+   automatic TX disabled. Confirm the startup RX check and the
+   `Bench CAT PTT: 180s TX deadline` warning. Briefly toggle WSJT-X **Test PTT**
+   on then off; check the radio returns to receive. No network audio is
+   expected. Stop immediately and manually unkey if RX cannot be confirmed.
+9. With RF inhibited, test the 180-second trip and a CAT-client/Ethernet
+   disconnect in separate runs. Watch the physical radio return to receive
+   and the TX lockout log. Reboot between trip tests; reconnecting or sending
+   `T 0` must not re-arm TX. Keep a working manual unkey method available.
+   These physical failure tests remain unqualified until observed.
+
+This is not strictly read-only radio initialization: upstream `rig_open`
+changes CAT settings (for example `K22;` extended-command mode), and normal
+close attempts to restore them. Unplugging can prevent restoration. The
+application's bench PTT guard is not a safety interlock. Local polling,
+initial WSJT-X CAT, and physical Rig-split/VFO-B changes are operator-confirmed;
+Basic CAT PTT, release at 30 seconds, and subsequent TX rejection are also
+operator-confirmed, as are re-arming after restart and immediate observed
+RX on Ethernet cable removal during PTT. CAT-client-only disconnect unkey
+and sustained operation remain unqualified. Initial native receive streaming
+now has real-board capture coverage; listening/endurance and physical PTT
+safety qualification remain separate milestones.
+
 ## Experimental P4 USB/IP profile
 
 Select **DigiBridge -> USB/IP physical device forwarding** with the P4 board

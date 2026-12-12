@@ -1,0 +1,29 @@
+#pragma once
+
+#define PACKAGE_NAME "Hamlib"
+#define PACKAGE_VERSION "5.0~git"
+#define PACKAGE_STRING "Hamlib 5.0~git"
+#define ABI_VERSION 5
+#define HAVE_PTHREAD 1
+#define HAVE_UNISTD_H 1
+#define HAVE_SYS_TYPES_H 1
+#define HAVE_SYS_TIME_H 1
+#define HAVE_SYS_SOCKET_H 1
+#define HAVE_SYS_SELECT_H 1
+#define HAVE_SYS_IOCTL_H 1
+#define HAVE_NETINET_IN_H 1
+#define HAVE_NETDB_H 1
+#define HAVE_ARPA_INET_H 1
+#define HAVE_SLEEP 1
+#define HAVE_USLEEP 1
+#define HAVE_CLOCK_GETTIME 1
+#define HAVE_GETTIMEOFDAY 1
+#define HAVE_STRDUP 1
+#define HAVE_STRSEP 1
+#define HAVE_STRCASECMP 1
+#define HAVE_SNPRINTF 1
+#define HAVE_VSNPRINTF 1
+#define HAVE_STRUCT_TIMESPEC 1
+#define SIZEOF_LONG 4
+#define SIZEOF_LONG_LONG 8
+#define SIZEOF_VOID_P 4

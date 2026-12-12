@@ -16,6 +16,12 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "usb/uac_host.h"
+#if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_RX
+#include "hamlib_rx_stream.h"
+#endif
+#if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
+#include "hamlib_tx_stream.h"
+#endif
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -36,7 +42,7 @@ static QueueHandle_t events;
 // RX and TX share the driver's physical USB device registration.
 static std::mutex audio_lifecycle_mutex;
 static std::atomic<unsigned> rx_level{100};
-#if CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST || CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+#if CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST || CONFIG_DIGIBRIDGE_TCI_TX_AUDIO || CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
 static QueueHandle_t output_events;
 #endif
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
@@ -405,7 +411,7 @@ static void on_driver_event(uint8_t address, uint8_t interface_number,
     if (event == UAC_HOST_DRIVER_EVENT_RX_CONNECTED) {
         destination = events;
     }
-#if CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST || CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+#if CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST || CONFIG_DIGIBRIDGE_TCI_TX_AUDIO || CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
     else if (event == UAC_HOST_DRIVER_EVENT_TX_CONNECTED) {
         destination = output_events;
     }
@@ -428,6 +434,11 @@ static void on_device_event(uac_host_device_handle_t handle,
         event != UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR) {
         return;
     }
+#if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
+    if (arg == output_events) {
+        hamlib_transmit_stream().sink_available(false);
+    }
+#endif
     AudioEvent message = {};
     message.handle = handle;
     message.event = event;
@@ -445,7 +456,7 @@ static esp_err_t open_audio(const AudioEvent &event, unsigned channels,
     config.iface_num = event.interface_number;
     config.buffer_size = 19200;
     config.buffer_threshold = 4800;
-#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO || CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
     if (channels == 2) {
         config.buffer_size = 12288;
         config.buffer_threshold = 3840;
@@ -486,7 +497,7 @@ static esp_err_t open_audio(const AudioEvent &event, unsigned channels,
         stream.channels = channels;
         stream.bit_resolution = 16;
         stream.sample_freq = 48000;
-#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO || CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
         if (channels == 2) {
             stream.flags = FLAG_STREAM_SUSPEND_AFTER_START;
         }
@@ -521,6 +532,28 @@ static esp_err_t open_audio(const AudioEvent &event, unsigned channels,
         err = prepare_tx_levels(*device);
     }
 #endif
+#if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
+    if (err == ESP_OK && channels == 2) {
+        bool muted = true;
+        int16_t volume = 0;
+        err = uac_host_device_set_mute(*device, false);
+        if (err == ESP_OK) {
+            err = uac_host_device_get_mute(*device, &muted);
+        }
+        if (err == ESP_OK && muted) {
+            err = ESP_ERR_INVALID_RESPONSE;
+        }
+        if (err == ESP_OK) {
+            err = uac_host_device_get_volume_db(*device, &volume);
+        }
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Hamlib TX codec unmuted; existing volume=%.4f dB; set WSJT-X attenuation before TX",
+                     volume / 256.0);
+        } else {
+            ESP_LOGE(TAG, "Cannot verify Hamlib TX codec controls: %s", esp_err_to_name(err));
+        }
+    }
+#endif
     return err;
 }
 
@@ -549,7 +582,10 @@ static void capture_audio(const AudioEvent &event)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Cannot start 48 kHz mono input: %s", esp_err_to_name(err));
     } else {
-#if CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
+#if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_RX
+        hamlib_receive_stream().source_available(true);
+        ESP_LOGI(TAG, "Capturing 48000 Hz mono PCM16 for native Hamlib RX");
+#elif CONFIG_DIGIBRIDGE_TCI_SYNTHETIC_TEST
         ESP_LOGI(TAG, "Capturing and discarding USB input during synthetic TCI test");
 #elif CONFIG_DIGIBRIDGE_TCI_RX
         ESP_LOGI(TAG, "Streaming 48000 Hz mono input to TCI when subscribed");
@@ -562,14 +598,14 @@ static void capture_audio(const AudioEvent &event)
         uint32_t timeouts = 0;
         const int64_t start = esp_timer_get_time();
         const int64_t report_interval =
-#if CONFIG_DIGIBRIDGE_TCI_RX
+#if CONFIG_DIGIBRIDGE_TCI_RX || CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_RX
             10000000;
 #else
             1000000;
 #endif
         int64_t next_report = start + report_interval;
         while (
-#if CONFIG_DIGIBRIDGE_TCI_RX
+#if CONFIG_DIGIBRIDGE_TCI_RX || CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_RX
             true
 #else
             esp_timer_get_time() - start < 10000000
@@ -601,6 +637,9 @@ static void capture_audio(const AudioEvent &event)
                 tci_rx_audio(buffer, count);
                 icom_lan_rx_audio(buffer, count);
 #endif
+#if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_RX
+                hamlib_receive_stream().push(buffer, count, esp_timer_get_time());
+#endif
                 for (uint32_t i = 0; i < count; i += 2) {
                     const int32_t sample = static_cast<int16_t>(
                         static_cast<uint16_t>(buffer[i]) | (static_cast<uint16_t>(buffer[i + 1]) << 8));
@@ -620,10 +659,93 @@ static void capture_audio(const AudioEvent &event)
         ESP_LOGI(TAG, "Capture ended: %" PRIu64 " bytes in %" PRId64 " ms; peak=%" PRIu32
                  "; timeouts=%" PRIu32, total, elapsed / 1000, peak, timeouts);
     }
+#if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_RX
+    hamlib_receive_stream().source_available(false);
+#endif
     close_audio(device);
 }
 
-#if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+#if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
+static void output_task(void *)
+{
+    auto &stream = hamlib_transmit_stream();
+    static HamlibTxStream::Playback packet;
+    for (;;) {
+        stream.poll(esp_timer_get_time());
+        AudioEvent event = {};
+        if (xQueueReceive(output_events, &event, pdMS_TO_TICKS(5)) != pdTRUE || !event.connected) {
+            continue;
+        }
+        uac_host_device_handle_t device = nullptr;
+        esp_err_t err = open_audio(event, 2, output_events, &device);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Cannot prepare Hamlib 48 kHz stereo output: %s", esp_err_to_name(err));
+            stream.sink_available(false);
+            close_audio(device);
+            continue;
+        }
+        stream.sink_available(true);
+        ESP_LOGI(TAG, "Hamlib TX output ready; 40 ms prebuffer; audio does not key PTT");
+        bool active = false;
+        uint32_t epoch = 0;
+        uint64_t total = 0;
+        int64_t report_at = esp_timer_get_time() + 10000000;
+        for (;;) {
+            stream.poll(esp_timer_get_time());
+            AudioEvent pending = {};
+            if (xQueueReceive(output_events, &pending, 0) == pdTRUE) {
+                if (!pending.connected && pending.handle == device) {
+                    ESP_LOGE(TAG, "Hamlib output %s",
+                             pending.event == UAC_HOST_DRIVER_EVENT_DISCONNECTED ?
+                             "disconnected" : "transfer error");
+                    break;
+                }
+                ESP_LOGW(TAG, "Unexpected Hamlib output event");
+            }
+            if (active && !stream.playing(epoch)) {
+                err = uac_host_device_suspend(device);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "Cannot flush/suspend Hamlib output: %s", esp_err_to_name(err));
+                    break;
+                }
+                active = false;
+                ESP_LOGI(TAG, "Hamlib output suspended/flushed; accepted %" PRIu64 " stereo bytes", total);
+            }
+            if (!stream.take(packet)) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            if (!active) {
+                err = uac_host_device_resume(device);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "Cannot resume Hamlib output: %s", esp_err_to_name(err));
+                    break;
+                }
+                active = true;
+                epoch = packet.generation;
+                total = 0;
+                report_at = esp_timer_get_time() + 10000000;
+            }
+            if (!stream.playing(packet.generation)) {
+                continue;
+            }
+            err = uac_host_device_write(device, packet.pcm, packet.length, pdMS_TO_TICKS(20));
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Hamlib USB playback write failed: %s", esp_err_to_name(err));
+                break;
+            }
+            stream.written(packet.generation, packet.length, esp_timer_get_time());
+            total += packet.length;
+            if (esp_timer_get_time() >= report_at) {
+                ESP_LOGI(TAG, "Hamlib TX accepted %" PRIu64 " stereo bytes", total);
+                report_at += 10000000;
+            }
+        }
+        stream.sink_available(false);
+        close_audio(device);
+    }
+}
+#elif CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
 static void output_task(void *)
 {
     static TxPacket packet;
@@ -866,7 +988,7 @@ esp_err_t start_audio_capture_diagnostic()
         vQueueDelete(events);
         return ESP_ERR_NO_MEM;
     }
-#if CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST || CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+#if CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST || CONFIG_DIGIBRIDGE_TCI_TX_AUDIO || CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
     output_events = xQueueCreate(8, sizeof(AudioEvent));
     if (!output_events) {
         vTaskDelete(capture_task);
@@ -909,7 +1031,7 @@ esp_err_t start_audio_capture_diagnostic()
     esp_err_t err = uac_host_install(&config);
     if (err != ESP_OK) {
         vTaskDelete(capture_task);
-#if CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST || CONFIG_DIGIBRIDGE_TCI_TX_AUDIO
+#if CONFIG_DIGIBRIDGE_AUDIO_TX_SILENCE_TEST || CONFIG_DIGIBRIDGE_TCI_TX_AUDIO || CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
         vTaskDelete(playback_task);
         vQueueDelete(output_events);
 #if CONFIG_DIGIBRIDGE_TCI_TX_AUDIO

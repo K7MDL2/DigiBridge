@@ -1,0 +1,36 @@
+#pragma once
+
+#define PACKAGE_NAME "Hamlib"
+#define PACKAGE_VERSION "5.0~git"
+#define PACKAGE_STRING "Hamlib 5.0~git"
+#define ABI_VERSION 5
+#define HAVE_PTHREAD 1
+#define HAVE_WINDOWS_H 1
+#define HAVE_WS2TCPIP_H 1
+#define HAVE_WSPIAPI_H 1
+#define HAVE_UNISTD_H 1
+#define HAVE_SYS_TYPES_H 1
+#define HAVE_SYS_TIME_H 1
+#define HAVE_SLEEP 1
+#define HAVE_USLEEP 1
+#define HAVE_CLOCK_GETTIME 1
+#define HAVE_GETTIMEOFDAY 1
+#define HAVE_STRDUP 1
+#define HAVE_STRCASECMP 1
+#define HAVE_SNPRINTF 1
+#define HAVE_VSNPRINTF 1
+#define HAVE_STRUCT_TIMESPEC 1
+#define SIZEOF_LONG 4
+#define SIZEOF_LONG_LONG 8
+#define SIZEOF_VOID_P 8
+
+#ifndef timersub
+#define timersub(a, b, result) do { \
+    (result)->tv_sec = (a)->tv_sec - (b)->tv_sec; \
+    (result)->tv_usec = (a)->tv_usec - (b)->tv_usec; \
+    if ((result)->tv_usec < 0) { \
+        --(result)->tv_sec; \
+        (result)->tv_usec += 1000000; \
+    } \
+} while (0)
+#endif
