@@ -134,15 +134,29 @@ hardware disconnect/reconnect recovery after the close correction.
 
 The service provides `chk_vfo`, `dump_state`, frequency/mode/VFO get/set,
 split enable/disable and TX frequency/mode get/set, PTT read, receive/unkey,
-power-state read,
+power-state read, SWR and RF-output-power meter reads,
 mode-lock read, and server information. It supports short and long commands
 and `+` extended responses. Discovery exposes only the implemented subset:
-no TX ranges, optional functions/levels, or audio formats. CAT PTT capability
+no TX ranges, optional functions, level setters, or audio formats. CAT PTT capability
 is advertised only when the separate bench PTT option is enabled.
 `+\\stream_caps` returns an empty successful capability list unless the
 separate native receive-audio option is enabled. Unsupported
 commands, including raw CAT, return explicit errors. Transmit-on is rejected
 unless the bench PTT option is enabled and its guard has not tripped.
+
+`l SWR` and `l RFPOWER_METER_WATTS` are advertised only when the K3 backend
+supports them, and forward actual Hamlib reads and errors. The installed
+WSJT-X build requests these meters while transmitting when its PWR and SWR
+option is enabled. The K3 power reading is Hamlib's estimate from the
+radio's coarse bargraph, not a calibrated wattmeter; it may fail if the
+radio's transmit meter is set to ALC rather than power. Meter readings
+and WSJT-X's SWR protection are not validated on hardware and must not
+replace independent RF monitoring or protection. These synchronous CAT
+reads can delay unkey and deadline servicing if the radio is slow.
+An invalid-argument error on an RF-power read logs the ALC/CMP meter
+selection as a possible cause. DigiBridge does not change that selection:
+WSJT-X does not signal whether its SWR-protection option is enabled.
+RF power/drive and microphone-gain setters remain unsupported.
 
 Split support forwards `S/s`, `I/i`, `X/x`, and combined `K/k` to actual
 Hamlib split APIs. It does not simulate success or keep a separate network
@@ -152,6 +166,18 @@ through CAT. `None` mode and `-1` passband preserve split mode/width where
 the upstream API supports them. Ordinary receive frequency/mode calls and
 the protocol's existing no-VFO-argument mode remain unchanged. The backend's
 emulated VFO selection supports NET rigctl's assisted split operations.
+Client receive-frequency queries temporarily disable Hamlib's shared cache
+timeout and read the K3, so a recent poll does not hide a front-panel band
+change. The timeout is restored even if the read fails. This does not eliminate
+in-flight network delays or CAT communication errors.
+The server logs incoming receive/split frequency writes before execution and
+logs successful completion or rejection afterward, to correlate client writes
+with front-panel changes and CAT delays. These logs do not prove physical
+readback.
+Rejected or failed CAT commands log their descriptive command name, original
+request, Hamlib error code and description; unrecognized commands are labeled
+`unknown`. A pending TX audio drain is reported as an informational retry,
+not a command failure; actual drain faults remain warnings.
 The installed client can use ordinary `M` with B selected rather than `X`.
 The pinned K3 ordinary mode setter can synchronize both VFO modes while
 split is active; this port preserves that backend policy. Cross-mode K3

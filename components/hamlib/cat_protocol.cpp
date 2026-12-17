@@ -49,6 +49,7 @@ constexpr Command commands[] = {
     {"get_split_mode", "x", 0, true}, {"set_split_mode", "X", 2, false},
     {"get_split_freq_mode", "k", 0, true}, {"set_split_freq_mode", "K", 3, false},
     {"get_ptt", "t", 0, true}, {"set_ptt", "T", 1, false},
+    {"get_level", "l", 1, true},
     {"get_info", "_", 0, true}, {"get_powerstat", "", 0, true},
     {"get_lock_mode", "", 0, false},
     {"stream_caps", "", 0, false},
@@ -56,6 +57,12 @@ constexpr Command commands[] = {
     {"stream_status", "", 1, false},
     {"stream_drain", "", 1, false},
 };
+constexpr setting_t meter_levels = RIG_LEVEL_SWR | RIG_LEVEL_RFPOWER_METER_WATTS;
+
+setting_t available_meters(const RIG *rig)
+{
+    return rig->caps->get_level ? rig->state_addr->has_get_level & meter_levels : 0;
+}
 
 bool integer(const char *text, long &value)
 {
@@ -94,7 +101,7 @@ void dump_state(RIG *rig, Output &out, bool ptt_enabled)
                 static_cast<unsigned long long>(range.modes), range.low_power,
                 range.high_power, unsigned(range.vfo), unsigned(range.ant));
     }
-    // No TX ranges or optional functions/levels are exposed by this CAT-only server.
+    // No TX ranges or optional functions are exposed by this CAT-only server.
     out.add("0 0 0 0 0 0 0\n0 0 0 0 0 0 0\n");
     for (const auto &step : state.tuning_steps) {
         if (RIG_IS_TS_END(step)) {
@@ -109,7 +116,8 @@ void dump_state(RIG *rig, Output &out, bool ptt_enabled)
         }
         out.add("0x%llx %ld\n", static_cast<unsigned long long>(filter.modes), long(filter.width));
     }
-    out.add("0 0\n0\n0\n0\n0\n\n\n0x0\n0x0\n0x0\n0x0\n0x0\n0x0\n");
+    out.add("0 0\n0\n0\n0\n0\n\n\n0x0\n0x0\n0x%llx\n0x0\n0x0\n0x0\n",
+            static_cast<unsigned long long>(available_meters(rig)));
     out.add("vfo_ops=0x0\nptt_type=0x%x\ntargetable_vfo=0x0\n",
             unsigned(ptt_enabled ? RIG_PTT_RIG : RIG_PTT_NONE));
     out.add("has_set_vfo=%d\nhas_get_vfo=%d\nhas_set_freq=%d\nhas_get_freq=%d\n",
@@ -133,6 +141,7 @@ int execute(RIG *rig, const Command &command, char *const *args, bool extended, 
             const int released = stop == HamlibAudioStop::Fault && ptt_control->active() ? ptt_control->abort(rig) :
                 ptt_control->set(rig, RIG_PTT_OFF, now_us);
             if (released != RIG_OK) {
+                out.reply.drain_pending = false;
                 result = released;
             }
         }
@@ -189,11 +198,48 @@ int execute(RIG *rig, const Command &command, char *const *args, bool extended, 
         dump_state(rig, out, ptt_control && ptt_control->enabled());
         return RIG_OK;
     }
+    if (!strcmp(name, "get_level")) {
+        setting_t level = 0;
+        if (!strcmp(args[0], "SWR")) {
+            level = RIG_LEVEL_SWR;
+        } else if (!strcmp(args[0], "RFPOWER_METER_WATTS")) {
+            level = RIG_LEVEL_RFPOWER_METER_WATTS;
+        }
+        if (!(available_meters(rig) & level)) {
+            return -RIG_ENAVAIL;
+        }
+        value_t value = {};
+        const int result = rig_get_level(rig, RIG_VFO_CURR, level, &value);
+        if (result == RIG_OK) {
+            if (!std::isfinite(value.f) || value.f < 0) {
+                return -RIG_EPROTO;
+            }
+            out.add("%s%g\n", extended ? "Level Value: " : "", double(value.f));
+        }
+        return result;
+    }
     if (!strcmp(name, "get_freq") || !strcmp(name, "get_split_freq")) {
         const bool split = !strcmp(name, "get_split_freq");
         freq_t frequency = 0;
-        const int result = split ? rig_get_split_freq(rig, RIG_VFO_TX, &frequency) :
-                           rig_get_freq(rig, RIG_VFO_CURR, &frequency);
+        int result;
+        if (split) {
+            result = rig_get_split_freq(rig, RIG_VFO_TX, &frequency);
+        } else {
+            // Front-panel tuning must not be hidden by a recent diagnostic/client poll.
+            const int previous_timeout = rig_get_cache_timeout_ms(rig, HAMLIB_CACHE_ALL);
+            if (previous_timeout < 0) {
+                return -RIG_EIO;
+            }
+            result = rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, 0);
+            if (result != RIG_OK) {
+                return result;
+            }
+            result = rig_get_freq(rig, RIG_VFO_CURR, &frequency);
+            const int restored = rig_set_cache_timeout_ms(rig, HAMLIB_CACHE_ALL, previous_timeout);
+            if (result == RIG_OK && restored != RIG_OK) {
+                result = restored;
+            }
+        }
         if (result == RIG_OK) {
             out.add("%s%.0f\n", extended ? (split ? "TX Frequency: " : "Frequency: ") : "",
                     frequency);
@@ -406,6 +452,8 @@ int hamlib_cat_command(RIG *rig, const char *line, HamlibCatReply &reply,
 {
     reply.length = 0;
     reply.close = false;
+    reply.command_name = nullptr;
+    reply.drain_pending = false;
     reply.text[0] = '\0';
     Output out{reply};
     char input[256];
@@ -422,11 +470,12 @@ int hamlib_cat_command(RIG *rig, const char *line, HamlibCatReply &reply,
     }
     char *words[12];
     int count = 0;
+    bool too_many_arguments = false;
     char *save = nullptr;
     for (char *word = strtok_r(cursor, " \t\r\n", &save); word; word = strtok_r(nullptr, " \t\r\n", &save)) {
         if (count == 12) {
-            out.add("RPRT %d\n", -RIG_EINVAL);
-            return -RIG_EINVAL;
+            too_many_arguments = true;
+            break;
         }
         words[count++] = word;
     }
@@ -434,7 +483,9 @@ int hamlib_cat_command(RIG *rig, const char *line, HamlibCatReply &reply,
         out.add("RPRT %d\n", -RIG_EINVAL);
         return -RIG_EINVAL;
     }
-    if (count == 1 && (!strcmp(words[0], "q") || !strcmp(words[0], "\\quit"))) {
+    if (count == 1 && !too_many_arguments &&
+        (!strcmp(words[0], "q") || !strcmp(words[0], "\\quit"))) {
+        reply.command_name = "quit";
         const int result = ptt ? ptt->abort(rig) : RIG_OK;
         out.add("RPRT %d\n", result);
         reply.close = true;
@@ -447,6 +498,13 @@ int hamlib_cat_command(RIG *rig, const char *line, HamlibCatReply &reply,
             command = &candidate;
             break;
         }
+    }
+    if (command) {
+        reply.command_name = command->name;
+    }
+    if (too_many_arguments) {
+        out.add("RPRT %d\n", -RIG_EINVAL);
+        return -RIG_EINVAL;
     }
     if (extended && strcmp(name, "chk_vfo")) {
         out.add("%s:", command ? command->name : name);
@@ -461,6 +519,7 @@ int hamlib_cat_command(RIG *rig, const char *line, HamlibCatReply &reply,
     if (out.failed) {
         reply.length = 0;
         out.failed = false;
+        reply.drain_pending = false;
         result = -RIG_EINTERNAL;
     }
     if (extended || result != RIG_OK || (command && !command->getter)) {

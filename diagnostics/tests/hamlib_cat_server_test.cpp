@@ -2,6 +2,16 @@
 #include "hamlib_cat_server.h"
 #include "hamlib/rig_state.h"
 
+extern "C" void set_meter_read_result(int result);
+extern "C" const char *rigerror2(int result) {
+    switch (result) {
+    case -RIG_EINVAL: return "Invalid parameter\n";
+    case -RIG_ETIMEOUT: return "Communication timed out\n";
+    case -RIG_ENIMPL: return "Feature not implemented\n";
+    default: return "test error\n";
+    }
+}
+
 namespace {
 int64_t now_us = 0;
 std::deque<int> incoming;
@@ -69,6 +79,70 @@ int main()
     };
     {
         HamlibCatServer server;
+        now_us = 0; incoming.clear(); closed.clear(); logs.clear();
+        input = "+\\get_level RFPOWER_METER_WATTS\n";
+        output.clear(); peer_closed = false; blocked_output = false;
+        caps.get_level = rig_get_level;
+        state.has_get_level = RIG_LEVEL_SWR | RIG_LEVEL_RFPOWER_METER_WATTS;
+        set_meter_read_result(-RIG_EINVAL);
+        assert(server.prepare(&rig));
+        incoming.push_back(101);
+        server.poll(&rig, true, 1);
+        assert(logs.find("CAT command get_level rejected/failed: +\\get_level RFPOWER_METER_WATTS (-1: Invalid parameter)") != std::string::npos);
+        assert(logs.find("if K3 TX meter is ALC/CMP") != std::string::npos);
+        server.poll(&rig, true, 1);
+        assert(output.find("RPRT -1\n") != std::string::npos);
+        logs.clear();
+        set_meter_read_result(-RIG_ETIMEOUT);
+        input = "l RFPOWER_METER_WATTS\n";
+        server.poll(&rig, true, 1);
+        assert(logs.find("CAT command get_level rejected/failed: l RFPOWER_METER_WATTS (-5: Communication timed out)") != std::string::npos);
+        server.poll(&rig, true, 1);
+        logs.clear();
+        set_meter_read_result(-RIG_EINVAL);
+        input = "l SWR\n";
+        server.poll(&rig, true, 1);
+        assert(logs.find("CAT command get_level rejected/failed: l SWR (-1: Invalid parameter)") != std::string::npos);
+        server.poll(&rig, true, 1);
+        logs.clear();
+        input = "F invalid\n";
+        server.poll(&rig, true, 1);
+        assert(logs.find("CAT command set_freq rejected/failed: F invalid (-1: Invalid parameter)") != std::string::npos);
+        server.poll(&rig, true, 1);
+        logs.clear();
+        input = "bogus command\n";
+        server.poll(&rig, true, 1);
+        assert(logs.find("CAT command unknown rejected/failed: bogus command (-4: Feature not implemented)") != std::string::npos);
+        server.poll(&rig, true, 1);
+        logs.clear();
+        input = "F 1 2 3 4 5 6 7 8 9 10 11 12\n";
+        server.poll(&rig, true, 1);
+        assert(logs.find("CAT command set_freq rejected/failed: F 1 2 3 4 5 6 7 8 9 10 11 12 (-1: Invalid parameter)") != std::string::npos);
+        set_meter_read_result(RIG_OK);
+        server.stop(&rig);
+    }
+    {
+        HamlibCatServer server;
+        now_us = 0; incoming.clear(); closed.clear(); logs.clear();
+        input = "F 7074000\n"; output.clear(); peer_closed = false; blocked_output = false;
+        assert(server.prepare(&rig));
+        incoming.push_back(101);
+        server.poll(&rig, true, 1);
+        assert(logs.find("CAT frequency write received: F 7074000") != std::string::npos);
+        assert(logs.find("CAT frequency write completed: F 7074000") != std::string::npos);
+        server.poll(&rig, true, 1);
+        input = "+\\set_split_freq 7075000\n";
+        server.poll(&rig, true, 1);
+        assert(logs.find("CAT frequency write received: +\\set_split_freq 7075000") != std::string::npos);
+        server.poll(&rig, true, 1);
+        logs.clear();
+        input = "f\n";
+        server.poll(&rig, true, 1);
+        assert(logs.find("CAT frequency write") == std::string::npos);
+        server.stop(&rig);
+    }
+    {
+        HamlibCatServer server;
         start(server);
         peer_closed = true;
         server.poll(&rig, true, 1);
@@ -129,6 +203,26 @@ int main()
         assert(!keyed());
     }
 #if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_TX
+    {
+        HamlibCatServer server;
+        start(server);
+        auto &rx = hamlib_receive_stream();
+        rx.drain_result = -RIG_ETIMEOUT;
+        rx.drain_pending = true;
+        logs.clear(); output.clear();
+        input = "+\\stream_drain 4\n";
+        server.poll(&rig, true, 1);
+        assert(logs.find("stream_drain pending: +\\stream_drain 4 (audio still draining; retry, -5)") != std::string::npos);
+        server.poll(&rig, true, 1);
+        assert(output.find("RPRT -5\n") != std::string::npos);
+        logs.clear();
+        rx.drain_pending = false;
+        input = "+\\stream_drain 4\n";
+        server.poll(&rig, true, 1);
+        assert(logs.find("stream_drain rejected/failed: +\\stream_drain 4 (-5: Communication timed out)") != std::string::npos);
+        rx.drain_result = -RIG_ENIMPL;
+        server.stop(&rig);
+    }
     {
         auto &rx = hamlib_receive_stream();
         const int polls = rx.poll_calls;

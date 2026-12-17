@@ -100,6 +100,9 @@ response framing, read/write operations, strict argument/error handling,
 receive/unkey dispatch, split enable/disable, separate RX/TX frequency/mode
 state, and rejection of transmit-on/raw commands. Split commands include
 `S/s`, `I/i`, `X/x`, and combined `K/k`; backend errors are propagated.
+The installed Hamlib client also tests discovery and read-only `l SWR` and
+`l RFPOWER_METER_WATTS` through NET rigctl. Meter values are mocked; hardware
+readback and transmit safety are not established by these tests.
 The opt-in PTT controller is tested at the exact 30-second boundary,
 including repeated key commands, normal release/rekey, stuck/readback
 failures, emergency release retry, and reboot-only fault latching. Actual

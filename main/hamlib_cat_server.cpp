@@ -42,6 +42,43 @@ bool would_block()
 {
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
+
+bool frequency_write(const char *line)
+{
+    if (*line == '+') {
+        ++line;
+    }
+    line += strspn(line, " \t\r");
+    if (*line == '\\') {
+        ++line;
+    }
+    const size_t length = strcspn(line, " \t\r");
+    return (length == 1 && (*line == 'F' || *line == 'I' || *line == 'K')) ||
+           (length == strlen("set_freq") && !strncmp(line, "set_freq", length)) ||
+           (length == strlen("set_split_freq") && !strncmp(line, "set_split_freq", length)) ||
+           (length == strlen("set_split_freq_mode") && !strncmp(line, "set_split_freq_mode", length));
+}
+
+bool rf_power_query(const char *line)
+{
+    if (*line == '+') {
+        ++line;
+    }
+    line += strspn(line, " \t\r");
+    if (*line == '\\') {
+        ++line;
+    }
+    const size_t command_length = strcspn(line, " \t\r");
+    const bool getter = (command_length == 1 && *line == 'l') ||
+                        (command_length == strlen("get_level") &&
+                         !strncmp(line, "get_level", command_length));
+    line += command_length;
+    line += strspn(line, " \t\r");
+    const size_t argument_length = strcspn(line, " \t\r");
+    return getter && argument_length == strlen("RFPOWER_METER_WATTS") &&
+           !strncmp(line, "RFPOWER_METER_WATTS", argument_length) &&
+           line[argument_length + strspn(line + argument_length, " \t\r")] == '\0';
+}
 }
 
 HamlibCatServer::HamlibCatServer()
@@ -259,6 +296,10 @@ void HamlibCatServer::poll(RIG *rig, bool network_up, uint32_t network_epoch)
         }
         if (byte == '\n') {
             input[i] = '\0';
+            const bool frequency_command = frequency_write(input);
+            if (frequency_command) {
+                ESP_LOGI(tag, "CAT frequency write received: %s", input);
+            }
             const bool was_tripped = ptt.tripped();
             const int result = hamlib_cat_command(rig, input, reply, &ptt, now
 #if CONFIG_DIGIBRIDGE_HAMLIB_AUDIO_RX
@@ -271,7 +312,22 @@ void HamlibCatServer::poll(RIG *rig, bool network_up, uint32_t network_epoch)
                 reply.close = true;
             }
             if (result != RIG_OK) {
-                ESP_LOGW(tag, "CAT command rejected/failed: %s (%d)", input, result);
+                const char *name = reply.command_name ? reply.command_name : "unknown";
+                const char *reason = rigerror2(result);
+                const int reason_length = static_cast<int>(strcspn(reason, "\r\n"));
+                if (reply.drain_pending && result == -RIG_ETIMEOUT) {
+                    ESP_LOGI(tag, "CAT command %s pending: %s (audio still draining; retry, %d)",
+                             name, input, result);
+                } else if (result == -RIG_EINVAL && rf_power_query(input)) {
+                    ESP_LOGW(tag, "CAT command %s rejected/failed: %s (%d: %.*s); if K3 TX meter "
+                             "is ALC/CMP, select RF power/SWR to report power; meter setting unchanged",
+                             name, input, result, reason_length, reason);
+                } else {
+                    ESP_LOGW(tag, "CAT command %s rejected/failed: %s (%d: %.*s)",
+                             name, input, result, reason_length, reason);
+                }
+            } else if (frequency_command) {
+                ESP_LOGI(tag, "CAT frequency write completed: %s", input);
             }
             input_size -= i + 1;
             memmove(input, input + i + 1, input_size);

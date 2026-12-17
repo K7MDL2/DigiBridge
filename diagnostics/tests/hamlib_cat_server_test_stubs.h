@@ -55,6 +55,8 @@ struct TestAudioStream final : HamlibCatStreams {
     bool opened = false;
     bool failed = false;
     bool playing = false;
+    int drain_result = -RIG_ENIMPL;
+    bool drain_pending = false;
     int poll_calls = 0;
     void attach(uint32_t) { opened = failed = playing = false; }
     void close() { opened = playing = false; }
@@ -62,7 +64,11 @@ struct TestAudioStream final : HamlibCatStreams {
     bool faulted() { return opened && failed; }
     void set_ptt_state(bool value, int64_t) override { playing = value; }
     int poll(int64_t) { ++poll_calls; return RIG_OK; }
-    int command(const char *, char *const *, int, bool, HamlibCatReply &, int64_t) override {
+    int command(const char *name, char *const *, int, bool, HamlibCatReply &reply, int64_t) override {
+        if (!std::strcmp(name, "stream_drain")) {
+            reply.drain_pending = drain_pending;
+            return drain_result;
+        }
         return -RIG_ENIMPL;
     }
 };

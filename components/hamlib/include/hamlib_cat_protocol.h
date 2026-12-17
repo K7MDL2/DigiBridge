@@ -8,6 +8,8 @@ struct HamlibCatReply {
     char text[8192];
     size_t length = 0;
     bool close = false;
+    const char *command_name = nullptr;
+    bool drain_pending = false;
 };
 
 enum class HamlibAudioStop { None, Normal, Fault };

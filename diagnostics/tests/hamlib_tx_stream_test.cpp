@@ -153,12 +153,14 @@ int main()
         assert(!tx.take(packet)); // Do not drain past an unacknowledged USB write.
         tx.written(old_epoch, 1920, now);
         assert(command("+\\stream_drain " + std::to_string(id)) == -RIG_ETIMEOUT);
+        assert(reply.drain_pending);
         while (tx.take(packet)) {
             tx.written(packet.generation, packet.length, now);
         }
         assert(command("+\\stream_drain " + std::to_string(id)) == -RIG_ETIMEOUT);
         now += 70000;
         assert(command("+\\stream_drain " + std::to_string(id)) == RIG_OK);
+        assert(!reply.drain_pending);
         assert(command("+\\stream_close " + std::to_string(id)) == RIG_OK);
         assert(!ptt.active() && !ptt.tripped() && !tx.playing(old_epoch));
         assert(rx.active());

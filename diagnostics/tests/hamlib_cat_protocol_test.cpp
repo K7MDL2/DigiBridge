@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -29,6 +30,12 @@ int key_result = RIG_OK;
 int cache_timeout = 1000;
 int fresh_ptt_reads = 0;
 int ptt_read_result = RIG_OK;
+bool simulate_frequency_cache = false;
+freq_t cached_frequency = 0;
+int frequency_reads = 0;
+int meter_reads = 0;
+float swr = 1.5f;
+int meter_read_result = RIG_OK;
 
 VfoState &vfo_state(vfo_t vfo)
 {
@@ -44,8 +51,21 @@ void set_tx_mode(rmode_t mode, pbwidth_t width)
 
 extern "C" {
 const char hamlib_version[] = "Hamlib test backend";
+void set_meter_read_result(int result) { meter_read_result = result; }
 int rig_get_freq(RIG *, vfo_t vfo, freq_t *value) {
-    *value = vfo_state(vfo).frequency; return read_result;
+    if (simulate_frequency_cache && cache_timeout != 0) {
+        *value = cached_frequency;
+    } else {
+        *value = vfo_state(vfo).frequency;
+        ++frequency_reads;
+    }
+    return read_result;
+}
+int rig_get_level(RIG *, vfo_t vfo, setting_t level, value_t *value) {
+    assert(vfo == RIG_VFO_CURR);
+    ++meter_reads;
+    value->f = level == RIG_LEVEL_SWR ? swr : 25.0f;
+    return read_result != RIG_OK ? read_result : meter_read_result;
 }
 int rig_set_freq(RIG *, vfo_t vfo, freq_t value) {
     vfo_state(vfo).frequency = value; ++writes; return RIG_OK;
@@ -109,10 +129,10 @@ int rig_set_ptt(RIG *, vfo_t, ptt_t ptt) {
     return RIG_OK;
 }
 int rig_get_cache_timeout_ms(RIG *, hamlib_cache_t selection) {
-    assert(selection == HAMLIB_CACHE_PTT); return cache_timeout;
+    assert(selection == HAMLIB_CACHE_PTT || selection == HAMLIB_CACHE_ALL); return cache_timeout;
 }
 int rig_set_cache_timeout_ms(RIG *, hamlib_cache_t selection, int ms) {
-    assert(selection == HAMLIB_CACHE_PTT); cache_timeout = ms; return RIG_OK;
+    assert(selection == HAMLIB_CACHE_PTT || selection == HAMLIB_CACHE_ALL); cache_timeout = ms; return RIG_OK;
 }
 int rig_get_powerstat(RIG *, powerstat_t *power) { *power = RIG_POWER_ON; return read_result; }
 int rig_get_lock_mode(RIG *, int *locked) { *locked = 0; return read_result; }
@@ -144,6 +164,8 @@ int main(int argc, char **argv)
     caps.set_freq = rig_set_freq;
     caps.get_vfo = rig_get_vfo;
     caps.set_vfo = rig_set_vfo;
+    caps.get_level = rig_get_level;
+    state.has_get_level = RIG_LEVEL_SWR | RIG_LEVEL_RFPOWER_METER_WATTS | RIG_LEVEL_MICGAIN;
     state.rx_range_list[0] = {100000, 30000000, RIG_MODE_USB | RIG_MODE_LSB, -1, -1,
                              RIG_VFO_A | RIG_VFO_B, RIG_ANT_1, nullptr};
     state.tuning_steps[0] = {RIG_MODE_USB | RIG_MODE_LSB, 1};
@@ -171,6 +193,34 @@ int main(int argc, char **argv)
     expect("\\chk_vfo", "0\n");
     expect("f", "14074000\n");
     expect("+\\get_freq", "get_freq:\nFrequency: 14074000\nRPRT 0\n");
+    expect("l SWR", "1.5\n");
+    expect("+\\get_level RFPOWER_METER_WATTS",
+           "get_level: RFPOWER_METER_WATTS\nLevel Value: 25\nRPRT 0\n");
+    const int reads_before_unsupported = meter_reads;
+    expect("l MICGAIN", "RPRT -11\n", -RIG_ENAVAIL);
+    expect("L RFPOWER 0.5", "RPRT -4\n", -RIG_ENIMPL);
+    state.has_get_level &= ~RIG_LEVEL_SWR;
+    expect("l SWR", "RPRT -11\n", -RIG_ENAVAIL);
+    caps.get_level = nullptr;
+    expect("l RFPOWER_METER_WATTS", "RPRT -11\n", -RIG_ENAVAIL);
+    caps.get_level = rig_get_level;
+    assert(meter_reads == reads_before_unsupported);
+    state.has_get_level |= RIG_LEVEL_SWR;
+    swr = std::numeric_limits<float>::quiet_NaN();
+    expect("l SWR", "RPRT -8\n", -RIG_EPROTO);
+    swr = 1.5f;
+    simulate_frequency_cache = true;
+    cached_frequency = rx.frequency;
+    rx.frequency = 7074000;
+    const int reads_before = frequency_reads;
+    expect("f", "7074000\n");
+    assert(frequency_reads == reads_before + 1 && cache_timeout == 1000);
+    read_result = -RIG_ETIMEOUT;
+    expect("f", "RPRT -5\n", -RIG_ETIMEOUT);
+    assert(cache_timeout == 1000);
+    read_result = RIG_OK;
+    rx.frequency = 14074000;
+    simulate_frequency_cache = false;
     expect("F 14075000", "RPRT 0\n");
     expect("f", "14075000\n");
     expect("+M LSB 2100", "set_mode: LSB 2100\nRPRT 0\n");
@@ -229,6 +279,7 @@ int main(int argc, char **argv)
     assert(unkeys == 1);
     read_result = -RIG_ETIMEOUT;
     expect("+f", "get_freq:\nRPRT -5\n", -RIG_ETIMEOUT);
+    expect("l SWR", "RPRT -5\n", -RIG_ETIMEOUT);
     expect("T 0", "RPRT -5\n", -RIG_ETIMEOUT);
     expect("S 1 VFOB", "RPRT -5\n", -RIG_ETIMEOUT);
     expect("I 14078000", "RPRT -5\n", -RIG_ETIMEOUT);
@@ -243,6 +294,10 @@ int main(int argc, char **argv)
     assert(strstr(reply.text, "0 0 0 0 0 0 0\n0 0 0 0 0 0 0\n"));
     assert(strstr(reply.text, "ptt_type=0x0\n"));
     assert(strstr(reply.text, "has_set_freq=1\nhas_get_freq=1\n"));
+    char meter_mask[40];
+    std::snprintf(meter_mask, sizeof(meter_mask), "0x%llx\n0x0\n",
+                  static_cast<unsigned long long>(RIG_LEVEL_SWR | RIG_LEVEL_RFPOWER_METER_WATTS));
+    assert(strstr(reply.text, meter_mask));
     assert(!strcmp(reply.text + reply.length - 5, "done\n"));
     assert(hamlib_cat_command(nullptr, "f", reply) == -RIG_EIO);
     expect("q", "RPRT 0\n");
@@ -258,6 +313,8 @@ int main(int argc, char **argv)
         assert(ptt.set(&rig, RIG_PTT_ON, 1000000) == RIG_OK);
         assert(physical_ptt != RIG_PTT_OFF && cache_timeout == 1000);
         assert(hamlib_cat_command(&rig, "F 7074000", reply, &ptt, 2000000) == -RIG_ERJCTED);
+        assert(hamlib_cat_command(&rig, "l SWR", reply, &ptt, 2000000) == RIG_OK);
+        assert(!strcmp(reply.text, "1.5\n"));
         assert(ptt.set(&rig, RIG_PTT_ON, 180000000) == RIG_OK);
         assert(ptt.poll(&rig, 180999999) == RIG_OK && ptt.active());
         assert(ptt.poll(&rig, 181000000) == RIG_OK);

@@ -378,8 +378,9 @@ int HamlibTxStream::command(const char *name, char *const *args, int count,
             draining = true;
             drain_at = now_us;
         }
-        return !queued && !pending && now_us >= play_until + 20000 &&
-               now_us - last_pcm >= 20000 ? RIG_OK : -RIG_ETIMEOUT;
+        reply.drain_pending = queued || pending || now_us < play_until + 20000 ||
+                              now_us - last_pcm < 20000;
+        return reply.drain_pending ? -RIG_ETIMEOUT : RIG_OK;
     }
     if (!std::strcmp(name, "stream_status")) {
         if (!extended) {

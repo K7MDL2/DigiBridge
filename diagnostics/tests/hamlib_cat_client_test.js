@@ -33,6 +33,7 @@ async function main() {
                 'X', 'LSB', '2100', 'x', 'K', '14079000', 'PKTUSB', '3200', 'k',
                 'f', 'm', 'v', 'F', '7074000', 'S', '1', 'VFOB',
                 'I', '7076500', 'i', 'f', 'S', '0', 'VFOA', 's',
+                'l', 'SWR', 'l', 'RFPOWER_METER_WATTS',
                 'T', '1', 't', 'T', '0', 't',
             ], { windowsHide: true });
             children.add(child);
@@ -62,13 +63,15 @@ async function main() {
                 '1', 'VFOB', '14078500', 'LSB', '2100',
                 '14079000', 'PKTUSB', '3200',
                 '14076000', 'USB', '2400', 'VFOA',
-                '7076500', '7074000', '0', 'VFOA', '1', '0',
+                '7076500', '7074000', '0', 'VFOA', '1.5', '25', '1', '0',
             ]);
         }
         assert(requests.join('').includes('\\dump_state'));
         assert(requests.join('').includes('S 1 VFOB\n'));
         assert.match(requests.join(''), /^I 14078500(?:\.0+)?\r?$/m);
         assert.match(requests.join(''), /^(?:X|M) LSB 2100\r?$/m);
+        assert.match(requests.join(''), /^l SWR\r?$/m);
+        assert.match(requests.join(''), /^l RFPOWER_METER_WATTS\r?$/m);
         assert.equal(requests.join('').split('q\n').length - 1, 2);
         console.log('Installed WSJT-X Hamlib NET rigctl client: independent RX/split CAT, acknowledged close and reconnect passed');
     } finally {
