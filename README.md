@@ -1,36 +1,46 @@
 # DigiBridge
 
-DigiBridge is an ESP32-S3 **TCI (Transceiver Control Interface)** and **Icom LAN (RS-BA1)** (aka IcomNet) bridge that connects a **DigiRig Mobile** USB interface (CAT serial + bidirectional 48 kHz audio) to a conventional amateur radio over Wi-Fi.  The radio commands are mapped to IcomNet equivalents.  In this project, the first radio (aka rig) is an Elecraft K3.  So you have TCI <-> K3, routed via Icom compatible protocols.  Other radios can easily be added.
+DigiBridge is an ESP32-S3 or ESP32-P4-ETH (preferred) network bridge that connects a PC to a **DigiRig Mobile** USB interface (CAT serial + bidirectional 48 kHz audio) on a conventional amateur radio over Wi-Fi or wired ethernet.  
 
-It allows TCI-compatible or Icom LAN-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, antenna/squelch/power/S-meter, and RX/TX audio over a local network without running USB cables to the shack PC.
+There are 4 protocols explored here, each has their pros and cons:
+
+**TCI (Transceiver Control Interface)** - works well but has limited rig control support
+
+**Icom LAN (RS-BA1)** - aka IcomNet.  Better than TCI having more rig control support but requiries remapping Icom commands to your rig's equivalent.
+
+**USBIP** - works but lacks good network failure handling such as loss of connection during transmit will not shut off the transmitter.
+
+**HamLib NET** - CAT and 48KHz audio within hamlib - early beta.  This is likely the final answer but is in development.  For now it takes a modified build of WSJT-X 3.3.0 beta+ or newer.
+
+In this project, the first radio (aka rig) is an Elecraft K3.
+
+It allows hamlib, TCI-compatible or Icom LAN-compatible desktop software (such as SDR / digital-mode clients) to control radio frequency, mode, PTT, antenna/squelch/power/S-meter, and RX/TX audio over a local network without running USB cables to the shack PC.
 
 This works for an Elecraft K3 today, with a `rig` console selector (`K3` / `RigTBD`) in place so additional radios can be added cleanly.
 
 For LAN connected radios this project has little use.  For traditional analog interfaced radios, this allows a wireless interface with a local computer for use by programs that support TCI client functionality such as SDROxide (https://github.com/dividebysandwich/sdroxide).  That allows you to operate the radio from multiple locations without a normal computer nearby physically wired to the radio.
 
-This is tested with SDROxide.  I plan to test with other TCI client-enabled apps as I find them.
+This is tested with SDROxide.  I plan to test with other client-enabled apps.
 
 I have a related project https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge that is a TCI client itself for the purpose of bridging a Xiegu GPA-100 HF amplifier via BLE (aka Bluetooth) to a TCI server enabled radio for band-following and PTT over BT and/or GPIO PTT.  It also provides optional Band and PTT breakout with configurable patterns with console and web page administration.  I may integrate the web and GPIO features in this project.  For now I have an external band decoder on my K3 radios handling things so I do not need it today.  It would be easy to add.  If you have a particular need, open an issue to request a feature idea.  There is also a Discussions area open.
 
 This project was born from the desire to use sdroxide or WSJT-X with a pair of Elecraft K3 rigs on more than 1 computer. Since they are non-networked like most radios in existance today, using analog audio and RS232 interfaces, they are tied to a single computer.  I run the same programs on both Windows and Linux computers side-by-side for daily radio operating and for SDR app testing and development.  Hard to do if I have to keep switching radio hardware back and forth all day between multiple computers.  
 
-So I built a TCI interface.  TCI has several controls limitations - it was built for SDRs were most everything is done in the app. IcomNet with mapping to the K3 was a better solution and was quick to add.  But now have to add more rig support and that will be time consuming, and likely result in high support for oddities that will certainly arise.  Look at hamlib history. hamlib is working on network audio transport but it is not available today.
+So I built a TCI interface.  TCI has several controls limitations - it was built for SDRs were most everything is done in the app. IcomNet with mapping to the K3 was a better solution and was quick to add.  But now have to add more rig support and that will be time consuming, and likely result in high support for oddities that will certainly arise.  Look at hamlib history.  hamlib is working on network audio transport but it is not generally available today yet.
 
 After letting the above experience soak in, I think I have a better path in mind.  
 
-Current status
+The released DigiBridge is an ESP32-S3 for TCI and Icom LAN bridge, primarily for a K3 and DigiRig. USB/IP and ESP32-P4 support works but does not handle transmit protections during conenction failures.  I currently have a Waveshare ESP32-P4-WIFI6-POE-ETH module near the radio connected to a DigiRig Mobile as before.  This converts analog and serial for many types of radios. The CPU board has USB OTG 2.0 support with a Type A USB socket and proper current limiting, a USB C programming/debugging connector, Wifi6, BLE 5, and wired ethernet for the most reliable connections with lowest latency.  The WiFi and BLE are offloaded on a ESP32-C6 module.  The P4 is also faster than the S3.  
 
-The released DigiBridge is an ESP32-S3 TCI and Icom LAN bridge, primarily for a K3 and DigiRig. USB/IP and ESP32-P4 support are not implemented yet.
-
-Proposed next version
-
-A Waveshare ESP32-P4-WIFI6-POE-ETH module sits near the radio connected to a DigiRig Mobile as before.  This converts analog and serial for many types of radios. The CPU board has USB OTG 2.0 support with a Type A USB socket and proper current limiting, a USB C programming/debugging connector, Wifi6, BLE 5, and wired ethernet for the most reliable connections with lowest latency.  The WiFi and BLE are offloaded on a ESP32-C6 module.  The P4 is also faster than the S3.  
 ````
-PC applications ↔ USB/IP client ↔ Ethernet ↔ DigiBridge ↔ USB ↔ DigiRig ↔ Radio
+PC application ↔ Ethernet ↔ DigiBridge ↔ USB ↔ DigiRig ↔ Radio
 ````
+
+USBIP solution:
 The goal is for Windows or Linux applications to use the DigiRig’s serial and audio interfaces as if they were connected locally. USB/IP would be user-selected and exclusive of the existing TCI/Icom LAN server modes. Retaining those servers is no longer a priority.  USB/IP should be native to most versions of Windows and Linux.  I got USBIP working well but has a difficult issue - how to stop a transmitter in TX mode during a loss of network connection, there is nothing on the radio side that is watching and knows how to talk to each specific radio model connected.
 
---> What I have now that will likely be the final answer is hamlib's new NET interface that carries CAT over a network connection as before, but now also carries audio.  It is in development still but I have it working well so far with WSJT-X built from source with some local fixes.  I wil lbe monitoring hamlib's NET progress and maybe help along the way if I can.  In the meantime the IcomNet config is pretty good, you have to do a mapping between the Icom commands and your rigs equivalent, not that hard.
+HamLib solution:
+This will likely be the final solution.  It is hamlib's new NET interface that carries CAT over a network connection as before, but now also carries audio.  It is in development still but I have it working well so far with WSJT-X built from source with some local fixes.  I will be monitoring hamlib's NET progress and help along the way if I can.  In the meantime the IcomNet config is pretty good, you have to do a mapping between the Icom commands and your rigs equivalent, not that hard.
 
 Rig-local features
 - Band decoder: configurable per-band outputs for amplifiers, transverters, antenna switches and other equipment.
@@ -41,9 +51,7 @@ Rig-local features
 
 Operator controls, paddles and a MIDI console are better placed near the PC rather than on the radio-side bridge.
 
-Development is not expected to be difficult, there are already ESP32-P4 open source projects for USB/IP.  
-
-In summary, I see the next release of DigiBridge transitioning to USB/IP and possibly retain the TCI server and add a TCI client, both would be configured option.  The details of each rig operation is left to the control propgram that already well understand each rig type.  It is possible to emulate USB HID relays and add MIDI if ever needed.  A USB powered hub can expand remote USB device coverage so you could plug in a USB HID relay board.
+In summary, I see the next release of DigiBridge transitioning to hamlib NET and possibly retain the TCI server and add a TCI client, both would be configured options.  The details of each rig operation is left to the control program that already well understands each rig type.  It is possible to emulate USB HID relays and add MIDI if ever needed.  A USB powered hub can expand remote USB device coverage so you could plug in a USB HID relay board.
 
 I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mobile are products of [digirig.net](https://digirig.net/).
 
@@ -53,7 +61,8 @@ I am not affiliated with, endorsed by, or sponsored by Icom Incorporated (or Ele
 
 ## Features
 
-- **USB Host for DigiRig Mobile**: Hosts the DigiRig's internal USB hub, Silicon Labs CP210x CAT serial port, and 48 kHz USB Audio Class (UAC1) codec directly on the ESP32-S3 native USB port (Core 1 pinned UAC driver with 10 ms isochronous URBs and PSRAM audio buffering).
+- **HamLib NET**: early dev version of hamlib CAT control with added 48KHz audio for networked radios.  Testing on local built WSJT-X 3.3.0-bata13 only so far.
+- **USB Host for DigiRig Mobile**: Hosts the DigiRig's internal USB hub, Silicon Labs CP210x CAT serial port, and 48 kHz USB Audio Class (UAC1) codec directly on the ESP32-S3 (or P4) native USB port (Core 1 pinned UAC driver with 10 ms isochronous URBs and PSRAM audio buffering).
 - **TCI v1.9 Server (WebSocket TCP port `50001`)**:
   - 48 kHz stereo `float32` TCI receive and transmit audio streaming (single active client) backed by a 64-slot PSRAM ring buffer.
   - Elecraft K3 CAT frequency/mode readback and control, plus gated CAT PTT.
@@ -83,6 +92,7 @@ I am not affiliated with, endorsed by, or sponsored by Icom Incorporated (or Ele
 
 | Hardware | Status | Notes |
 | --- | --- | --- |
+| **ESP32-P4-ETH variant** | Supported | Native USB host supplies current-limited host 5V |
 | **ESP32-S3-DevKitC-1** (default) | Supported | Native USB host on `GPIO19`/`GPIO20`, console on `UART0` (`GPIO43`/`GPIO44`), 8 MB Octal PSRAM (N16R8) enabled for audio rings. No software host VBUS/mux GPIOs — supply host 5 V VBUS via the board's USB-OTG jumper or external supply. |
 | **ESP32-S3-USB-OTG** | Supported | Uses onboard USB mux and current-limited host power GPIOs (`GPIO12`/`13`/`17`/`18`) and `partitions-otg.csv` (8 MB). **Do not apply `config/sdkconfig.otg` to a DevKitC-1.** |
 | **DigiRig Mobile** | Supported | CP210x (`10c4:ea60`) CAT + C-Media UAC1 (`0d8c:013c`) 48 kHz audio. |
