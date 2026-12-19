@@ -325,6 +325,8 @@ Once booted, the console displays a `>` prompt. Run `log off` or `log error` if 
 
 When `CONFIG_DIGIBRIDGE_WEB_UI` is enabled (on by default in `DigiBridge -> Enable LAN web status and config UI`, port `80`), DigiBridge runs a lightweight, lower-priority HTTP server separate from the TCI WebSocket server (`50001`).
 
+<img width="905" height="606" alt="image" src="https://github.com/user-attachments/assets/2a7ec5f4-18b0-45b0-8e44-b349ddd1d1e0" />
+
 - **Initial login setup (USB serial console only)**: The web UI is **locked (`403 Forbidden`)** until you run `web auth` on the USB serial console to set a username and password. Both initial setup and password resets are restricted strictly to the USB serial console (`web auth` and `web clear` are refused over HTTP).
 - Once configured, open `http://<device-ip>/` in a browser on your LAN and sign in with your username and password (HTTP Basic Auth) to view live auto-refreshing status, adjust audio/Wi-Fi/TCI settings, or run console commands without a USB serial cable attached.
 
