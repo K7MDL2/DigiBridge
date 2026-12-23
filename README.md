@@ -30,7 +30,7 @@ So I built a TCI interface.  TCI has several controls limitations - it was built
 
 After letting the above experience soak in, I think I have a better path in mind.  
 
-The released DigiBridge is an ESP32-S3 for TCI and Icom LAN bridge, primarily for a K3 and DigiRig. USB/IP and ESP32-P4 support works but does not handle transmit protections during conenction failures.  I currently have a Waveshare ESP32-P4-WIFI6-POE-ETH module near the radio connected to a DigiRig Mobile as before.  This converts analog and serial for many types of radios. The CPU board has USB OTG 2.0 support with a Type A USB socket and proper current limiting, a USB C programming/debugging connector, Wifi6, BLE 5, and wired ethernet for the most reliable connections with lowest latency.  The WiFi and BLE are offloaded on a ESP32-C6 module.  The P4 is also faster than the S3.  
+The released DigiBridge is an ESP32-S3 or ESP32-P4 for TCI and Icom LAN bridge, primarily for a K3 and DigiRig. USB/IP support works but does not handle transmit protections during connection failures.  My CPU module of choice is the Waveshare ESP32-P4-WIFI6-POE-ETH module.  It is located near the radio connected to a DigiRig Mobile with a short USB cable.  This converts analog and serial for many types of radios. The CPU board has USB OTG 2.0 support with a Type A USB socket and proper current limiting, a USB C programming/debugging connector, Wifi6, BLE 5, and wired ethernet for the most reliable connections with lowest latency.  The WiFi and BLE are offloaded on a ESP32-C6 module.  The P4 is also faster than the S3.
 
 ````
 PC application ↔ Ethernet ↔ DigiBridge ↔ USB ↔ DigiRig ↔ Radio
@@ -51,11 +51,9 @@ Rig-local features
 
 Operator controls, paddles and a MIDI console are better placed near the PC rather than on the radio-side bridge.
 
-In summary, I see the next release of DigiBridge transitioning to hamlib NET and possibly retain the TCI server and add a TCI client, both would be configured options.  The details of each rig operation is left to the control program that already well understands each rig type.  It is possible to emulate USB HID relays and add MIDI if ever needed.  A USB powered hub can expand remote USB device coverage so you could plug in a USB HID relay board.
+In summary, I see the final release of DigiBridge transitioning to hamlib NET and possibly retain the TCI server and add a TCI client, both would be configured options.  The details of each rig operation is left to hamlib that already well understands each rig type.  It is possible to emulate USB HID relays and add MIDI if ever needed.  A USB powered hub can expand remote USB device coverage so you could plug in a USB HID relay board.
 
-I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mobile are products of [digirig.net](https://digirig.net/).
-
-I am not affiliated with, endorsed by, or sponsored by Icom Incorporated (or Elecraft, Inc.). Icom, IC-705, CI-V, and RS-BA1 are trademarks or registered trademarks of Icom Incorporated; Elecraft and K3 are trademarks of Elecraft, Inc. All product names remain the property of their respective owners. DigiBridge's network and CAT protocol implementations are clean-room implementations following published programming guides and open protocol specifications.
+I am not affiliated with DigiRig, just a happy customer. DigiRig and DigiRig Mobile are products of [digirig.net](https://digirig.net/).  I am not affiliated with, endorsed by, or sponsored by Icom Incorporated (or Elecraft, Inc.). Icom, IC-705, CI-V, and RS-BA1 are trademarks or registered trademarks of Icom Incorporated; Elecraft and K3 are trademarks of Elecraft, Inc. All product names remain the property of their respective owners. DigiBridge's network and CAT protocol implementations are clean-room implementations following published programming guides and open protocol specifications.
 
 ---
 
@@ -92,8 +90,8 @@ I am not affiliated with, endorsed by, or sponsored by Icom Incorporated (or Ele
 
 | Hardware | Status | Notes |
 | --- | --- | --- |
-| **ESP32-P4-ETH variant** | Supported | Native USB host supplies current-limited host 5V |
-| **ESP32-S3-DevKitC-1** (default) | Supported | Native USB host on `GPIO19`/`GPIO20`, console on `UART0` (`GPIO43`/`GPIO44`), 8 MB Octal PSRAM (N16R8) enabled for audio rings. No software host VBUS/mux GPIOs — supply host 5 V VBUS via the board's USB-OTG jumper or external supply. |
+| **ESP32-P4-WiFi6-POE-ETH or similar variant** | Supported | Native USB host supplies current-limited host 5V |
+| **ESP32-S3-DevKitC-1** | Supported | Native USB host on `GPIO19`/`GPIO20`, console on `UART0` (`GPIO43`/`GPIO44`), 8 MB Octal PSRAM (N16R8) enabled for audio rings. No software host VBUS/mux GPIOs — supply host 5 V VBUS via the board's USB-OTG jumper or external supply. |
 | **ESP32-S3-USB-OTG** | Supported | Uses onboard USB mux and current-limited host power GPIOs (`GPIO12`/`13`/`17`/`18`) and `partitions-otg.csv` (8 MB). **Do not apply `config/sdkconfig.otg` to a DevKitC-1.** |
 | **DigiRig Mobile** | Supported | CP210x (`10c4:ea60`) CAT + C-Media UAC1 (`0d8c:013c`) 48 kHz audio. |
 | **Elecraft K3** | Verified | 38400 8N1 CAT (`FA`, `MD`, `DT`, `TQ`, `TX`/`RX`, `PC`, `SQ`, `RG`, `SM`, `AN`, `AR`, `FT`, `PA`, `RA`, `RT`, `RO`, `SWT`). Other radios are not yet qualified (`RigTBD` placeholder available via `rig`). |
